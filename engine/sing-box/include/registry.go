@@ -27,6 +27,7 @@ import (
 	"github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing-box/protocol/group/balancer"
 	"github.com/sagernet/sing-box/protocol/pokrov/atslease"
+	"github.com/sagernet/sing-box/protocol/pokrov/avito"
 	"github.com/sagernet/sing-box/protocol/pokrov/dnstt"
 	"github.com/sagernet/sing-box/protocol/pokrov/hinvalid"
 	"github.com/sagernet/sing-box/protocol/pokrov/localdpi"
@@ -122,6 +123,7 @@ func OutboundRegistry() *outbound.Registry {
 	xray.RegisterOutbound(registry)
 	dnstt.RegisterOutbound(registry)
 	mts.RegisterOutbound(registry)
+	avito.RegisterOutbound(registry)
 	vk.RegisterOutbound(registry)
 	registerSlipstreamOutbound(registry)
 	balancer.RegisterLoadBalance(registry)

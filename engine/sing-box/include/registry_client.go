@@ -25,6 +25,7 @@ import (
 	"github.com/sagernet/sing-box/protocol/http"
 	"github.com/sagernet/sing-box/protocol/mixed"
 	"github.com/sagernet/sing-box/protocol/pokrov/atslease"
+	"github.com/sagernet/sing-box/protocol/pokrov/avito"
 	"github.com/sagernet/sing-box/protocol/pokrov/dnstt"
 	"github.com/sagernet/sing-box/protocol/pokrov/hinvalid"
 	"github.com/sagernet/sing-box/protocol/pokrov/localdpi"
@@ -68,6 +69,7 @@ func OutboundRegistry() *outbound.Registry {
 	atslease.RegisterOutbound(registry)
 	dnstt.RegisterOutbound(registry)
 	mts.RegisterOutbound(registry)
+	avito.RegisterOutbound(registry)
 	vk.RegisterOutbound(registry)
 	registerSlipstreamOutbound(registry)
 	smartaccess.RegisterOutbound(registry)
