@@ -54,9 +54,11 @@ func TestPrepareRejectsPrivilegedProfileSurfaces(t *testing.T) {
 	}
 }
 
-func TestPrepareAllowsWebSocketTransportPath(t *testing.T) {
-	input := strings.Replace(syntheticProfile, `{"type":"direct","tag":"direct"}`, `{"type":"vless","tag":"proxy","transport":{"type":"ws","path":"/tunnel"}}`, 1)
-	if _, _, err := Prepare([]byte(input)); err != nil {
-		t.Fatal(err)
+func TestPrepareAllowsNetworkTransportPaths(t *testing.T) {
+	for _, transport := range []string{"ws", "xhttp"} {
+		input := strings.Replace(syntheticProfile, `{"type":"direct","tag":"direct"}`, `{"type":"vless","tag":"proxy","transport":{"type":"`+transport+`","path":"/tunnel"}}`, 1)
+		if _, _, err := Prepare([]byte(input)); err != nil {
+			t.Fatalf("%s path: %v", transport, err)
+		}
 	}
 }

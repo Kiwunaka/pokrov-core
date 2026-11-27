@@ -186,7 +186,7 @@ func safeValues(value any, transport bool) bool {
 					return false
 				}
 				switch options["type"] {
-				case "http", "ws", "quic", "grpc", "httpupgrade":
+				case "http", "ws", "quic", "grpc", "httpupgrade", "xhttp":
 				default:
 					return false
 				}
