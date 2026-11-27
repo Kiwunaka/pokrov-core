@@ -368,11 +368,8 @@ func (h *Outbound) newConnection(ctx context.Context, conn net.Conn, metadata ad
 		return
 	}
 	raw, serverName, err := readClientHello(flow, h.externalECHOuterSNI || h.vpnDetour != "")
-	if h.vpnDetour != "" && probe == nil {
+	if h.vpnDetour != "" {
 		serverName, _ = h.BoundVPNDomain(&metadata)
-	}
-	if h.vpnDetour != "" && probe != nil {
-		serverName = metadata.Destination.Fqdn
 	}
 	if err != nil || !h.allows(serverName) {
 		if errors.Is(err, errECHUnsupported) {

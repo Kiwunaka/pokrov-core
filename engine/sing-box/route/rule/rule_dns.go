@@ -156,6 +156,9 @@ func NewDefaultDNSRule(ctx context.Context, logger log.ContextLogger, options op
 		item := NewQueryTypeItem(options.QueryType)
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
+		if window != nil {
+			window.queryType = item
+		}
 	}
 	if len(options.QueryClientSubnet) > 0 {
 		item := NewQueryClientSubnetItem(options.QueryClientSubnet)

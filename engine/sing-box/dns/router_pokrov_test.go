@@ -67,8 +67,9 @@ func TestPokrovSmartDNSDomainWalkKeepsReadinessGuard(t *testing.T) {
 	defer factory.Close()
 	leaseID := "0123456789abcdef0123456789abcdef"
 	smart := &pokrovFallbackTransport{TransportAdapter: NewTransportAdapter(C.DNSTypeHTTPS, "pokrov-smart-access-dns-"+leaseID, nil)}
+	protected := &pokrovFallbackTransport{TransportAdapter: NewTransportAdapter(C.DNSTypeHTTPS, "vpn-dns", nil)}
 	manager := NewTransportManager(factory.Logger(), nil, nil, smart.Tag())
-	manager.transportByTag = map[string]adapter.DNSTransport{smart.Tag(): smart}
+	manager.transportByTag = map[string]adapter.DNSTransport{smart.Tag(): smart, protected.Tag(): protected}
 	manager.defaultTransport = smart
 	ctx := service.ContextWith[adapter.DNSTransportManager](context.Background(), manager)
 	ctx = service.ContextWith[adapter.ConnectionManager](ctx, &struct{ adapter.ConnectionManager }{})
@@ -114,7 +115,11 @@ func TestPokrovSmartDNSDomainWalkKeepsReadinessGuard(t *testing.T) {
 		dnsRules = append(dnsRules,
 			option.DNSRule{Type: C.RuleTypeDefault, DefaultOptions: option.DefaultDNSRule{
 				RawDefaultDNSRule: option.RawDefaultDNSRule{Domain: []string{domain}, QueryType: []option.DNSQueryType{
-					option.DNSQueryType(mDNS.TypeA), option.DNSQueryType(mDNS.TypeAAAA), option.DNSQueryType(mDNS.TypeHTTPS), option.DNSQueryType(mDNS.TypeSVCB)}, PokrovCatalogWindow: window},
+					option.DNSQueryType(mDNS.TypeHTTPS), option.DNSQueryType(mDNS.TypeSVCB)}, PokrovCatalogWindow: window},
+				DNSRuleAction: option.DNSRuleAction{Action: C.RuleActionTypeRoute, RouteOptions: option.DNSRouteActionOptions{Server: protected.Tag()}}}},
+			option.DNSRule{Type: C.RuleTypeDefault, DefaultOptions: option.DefaultDNSRule{
+				RawDefaultDNSRule: option.RawDefaultDNSRule{Domain: []string{domain}, QueryType: []option.DNSQueryType{
+					option.DNSQueryType(mDNS.TypeA), option.DNSQueryType(mDNS.TypeAAAA)}, PokrovCatalogWindow: window},
 				DNSRuleAction: option.DNSRuleAction{Action: C.RuleActionTypeRoute, RouteOptions: option.DNSRouteActionOptions{Server: smart.Tag()}}}},
 			option.DNSRule{Type: C.RuleTypeDefault, DefaultOptions: option.DefaultDNSRule{
 				RawDefaultDNSRule: option.RawDefaultDNSRule{Domain: []string{domain}},
@@ -156,10 +161,14 @@ func TestPokrovSmartDNSDomainWalkKeepsReadinessGuard(t *testing.T) {
 	for _, queryType := range []uint16{mDNS.TypeA, mDNS.TypeAAAA, mDNS.TypeHTTPS, mDNS.TypeSVCB} {
 		message := new(mDNS.Msg)
 		message.SetQuestion(domains[1]+".", queryType)
-		calls := smart.calls.Load()
+		target := smart
+		if queryType == mDNS.TypeHTTPS || queryType == mDNS.TypeSVCB {
+			target = protected
+		}
+		calls := target.calls.Load()
 		response, err := router.Exchange(ctx, message, adapter.DNSQueryOptions{})
-		if err != nil || response == nil || response.Rcode != mDNS.RcodeSuccess || smart.calls.Load() != calls+1 {
-			t.Errorf("query %s did not reach owned DNS", mDNS.TypeToString[queryType])
+		if err != nil || response == nil || response.Rcode != mDNS.RcodeSuccess || target.calls.Load() != calls+1 {
+			t.Errorf("query %s did not reach %s", mDNS.TypeToString[queryType], target.Tag())
 		} else if queryType != mDNS.TypeA && len(response.Answer) != 0 {
 			t.Errorf("query %s did not preserve NOERROR/NODATA", mDNS.TypeToString[queryType])
 		}

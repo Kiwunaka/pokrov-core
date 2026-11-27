@@ -36,6 +36,7 @@ type catalogRuleWindow struct {
 	leasedTraffic bool
 	probeDNS      bool
 	probeServer   string
+	queryType     *QueryTypeItem
 	dnsTransports adapter.DNSTransportManager
 	probeUnbind   func()
 	probeAccess   sync.Mutex
@@ -133,11 +134,14 @@ func (w *catalogRuleWindow) start() error {
 		if w.probeCurrent != nil {
 			var transport adapter.DNSTransport
 			if w.probeDNS {
-				if w.dnsTransports != nil && w.probeServer == "pokrov-smart-access-dns-"+w.leaseID {
-					if bound, ok := w.dnsTransports.Transport(w.probeServer); ok && bound.Type() == C.DNSTypeHTTPS {
-						transport = bound
-					}
+				if w.dnsTransports == nil || w.probeServer != "pokrov-smart-access-dns-"+w.leaseID {
+					return nil
 				}
+				bound, ok := w.dnsTransports.Transport(w.probeServer)
+				if !ok || bound.Type() != C.DNSTypeHTTPS {
+					return nil
+				}
+				transport = bound
 			}
 			w.probeAccess.Lock()
 			w.probeUnbind = group.BindProbeWindow(lease, w.probeDNS, transport, w.catalogCurrent, w.probeCurrent)
@@ -178,9 +182,9 @@ func (w *catalogRuleWindow) selected() bool {
 }
 
 func (w *catalogRuleWindow) observeScopedBypass(metadata *adapter.InboundContext) {
-	// A service has a separate compiled window for each domain. Skipping a
-	// sibling domain's rule is normal in both route walks and readiness probes.
-	if w.leaseGroup == nil || w.lease == nil || !w.domainMatch.Match(metadata) {
+	// The service can have separate rules for each domain and DNS query type.
+	if w.leaseGroup == nil || w.lease == nil || !w.domainMatch.Match(metadata) ||
+		(w.queryType != nil && !w.queryType.Match(metadata)) {
 		return
 	}
 	domain := metadata.Domain

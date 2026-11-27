@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"net/netip"
 	"time"
 
+	"github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
@@ -21,9 +23,8 @@ type serviceProbeState struct {
 	connectError error
 }
 
-// ProbeServiceReadiness tests only the current service's bound DoH and visible
-// SNI TLS relay. It neither proves an HTTP feature nor supplies a raw dialer.
-// The explicit DoH transport does not assert an ordinary DNS rule walk.
+// ProbeServiceReadiness checks the current service's DoH and TLS path.
+// DNS-bound VPN also resolves its synthetic destination through the DNS rules.
 func (h *Outbound) ProbeServiceReadiness(ctx context.Context) (delayResult uint16, probeError error) {
 	h.mu.Lock()
 	group := h.serviceGroup
@@ -112,14 +113,25 @@ func (h *Outbound) ProbeServiceReadiness(ctx context.Context) (delayResult uint1
 			return 0, failure
 		}
 	}
+	metadata := adapter.InboundContext{
+		Network: "tcp", Destination: M.Socksaddr{Fqdn: domain, Port: 443},
+	}
+	if member.vpnDetour != "" {
+		if err := member.bindProbeDestination(ctx, resolver, &metadata); err != nil {
+			failure := &urltest.ProbeError{Stage: urltest.ProbeStageDNS, Err: err}
+			group.observeReadiness(probe, "dns", time.Now(), time.Since(started), failure, "")
+			return 0, failure
+		}
+		if !current(true) {
+			return 0, unavailable()
+		}
+	}
 	group.observeReadiness(probe, "dns", time.Now(), time.Since(started), nil, "")
 	client, incoming := net.Pipe()
 	stopClose := context.AfterFunc(ctx, func() { _ = client.Close(); _ = incoming.Close() })
 	done := make(chan error, 1)
 	var observation serviceProbeState
-	go member.newConnection(ctx, incoming, adapter.InboundContext{
-		Network: "tcp", Destination: M.Socksaddr{Fqdn: domain, Port: 443},
-	}, func(err error) { done <- err }, &observation)
+	go member.newConnection(ctx, incoming, metadata, func(err error) { done <- err }, &observation)
 	tlsClient := tls.Client(client, &tls.Config{
 		ServerName: domain, RootCAs: adapter.RootPoolFromContext(h.ctx),
 		Time: ntp.TimeFuncFromContext(h.ctx), MinVersion: tls.VersionTLS12,
@@ -167,4 +179,30 @@ func (h *Outbound) ProbeServiceReadiness(ctx context.Context) (delayResult uint1
 		delay = 65534
 	}
 	return uint16(delay), nil
+}
+
+func (h *Outbound) bindProbeDestination(ctx context.Context, resolver adapter.DNSRouter, metadata *adapter.InboundContext) error {
+	domain := metadata.Destination.Fqdn
+	response, err := resolver.Exchange(ctx, new(dns.Msg).SetQuestion(dns.Fqdn(domain), dns.TypeA),
+		adapter.DNSQueryOptions{DisableCache: true, DisableOptimisticCache: true})
+	if err != nil {
+		return err
+	}
+	if response == nil || response.Rcode != dns.RcodeSuccess || len(response.Answer) != 1 {
+		return errScope
+	}
+	record, ok := response.Answer[0].(*dns.A)
+	if !ok {
+		return errScope
+	}
+	address, ok := netip.AddrFromSlice(record.A)
+	if !ok || !address.Unmap().Is4() {
+		return errScope
+	}
+	metadata.FakeIP = true
+	metadata.OriginDestination = M.Socksaddr{Addr: address.Unmap(), Port: metadata.Destination.Port}
+	if boundDomain, _ := h.BoundVPNDomain(metadata); boundDomain != domain {
+		return errScope
+	}
+	return nil
 }
