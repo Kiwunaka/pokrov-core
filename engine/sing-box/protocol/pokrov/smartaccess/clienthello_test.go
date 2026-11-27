@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -129,6 +130,101 @@ func TestExternalECHKeepsExactOuterSNIAndPinnedRelay(t *testing.T) {
 				if _, err := NewOutbound(ctx, nil, nil, "invalid", options); err == nil {
 					t.Fatal("external ECH accepted a suffix authority")
 				}
+			}
+		})
+	}
+}
+
+type clientHelloFakeIPStore struct {
+	adapter.FakeIPStore
+	entries map[netip.Addr]string
+}
+
+func (s clientHelloFakeIPStore) Lookup(address netip.Addr) (string, bool) {
+	name, found := s.entries[address]
+	return name, found
+}
+
+type clientHelloFakeIP struct {
+	adapter.FakeIPTransport
+	store adapter.FakeIPStore
+}
+
+func (t clientHelloFakeIP) Store() adapter.FakeIPStore { return t.store }
+
+type clientHelloDNSManager struct {
+	adapter.DNSTransportManager
+	fakeIP adapter.FakeIPTransport
+}
+
+func (m clientHelloDNSManager) FakeIP() adapter.FakeIPTransport { return m.fakeIP }
+
+func TestDNSBoundVPNUsesExactDNSNameForECH(t *testing.T) {
+	allowed := netip.MustParseAddr("198.18.0.1")
+	unrelated := netip.MustParseAddr("198.18.0.2")
+	store := clientHelloFakeIPStore{entries: map[netip.Addr]string{
+		allowed: "service.test", unrelated: "other.test",
+	}}
+	for _, test := range []struct {
+		name       string
+		fakeIP     bool
+		origin     netip.Addr
+		wantDial   bool
+	}{
+		{"exact_dns_binding_with_different_outer_name", true, allowed, true},
+		{"different_dns_binding", true, unrelated, false},
+		{"sniffed_domain_without_dns_binding", false, allowed, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			raw := clientHelloRecord(true, "public.test")
+			manager := &clientHelloManager{expected: raw}
+			ctx := service.ContextWith[adapter.ConnectionManager](context.Background(), manager)
+			ctx = service.ContextWith[adapter.DNSTransportManager](ctx, clientHelloDNSManager{
+				fakeIP: clientHelloFakeIP{store: store},
+			})
+			ctx = service.ContextWith[adapter.OutboundManager](ctx, struct{ adapter.OutboundManager }{})
+			now := time.Now().UTC().Truncate(time.Second)
+			opts := option.PokrovSmartAccessOutboundOptions{
+				DialerOptions: option.DialerOptions{Detour: "managed-vpn"},
+				DNSBoundVPN:   true,
+				LeaseID:      "0123456789abcdef0123456789abcdef",
+				IssuedAt:     now.Format(timeLayout),
+				NewFlowsUntil: now.Add(time.Minute).Format(timeLayout),
+				ActiveFlowsUntil: now.Add(2 * time.Minute).Format(timeLayout),
+				RelayAddresses: []string{"1.1.1.1"},
+				Domains: []option.PokrovSmartAccessDomain{{Name: "service.test", Match: "exact"}},
+				MaxNewConnectionsPerMinute: 10, MaxConcurrentConnections: 2,
+			}
+			rawMember, err := NewOutbound(ctx, nil, nil, "smart", opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			member := rawMember.(*Outbound)
+			defer member.Close()
+			vpn := &clientHelloRelay{}
+			member.dialer = vpn
+			client, accepted := net.Pipe()
+			defer client.Close()
+			_ = client.SetDeadline(time.Now().Add(time.Second))
+			done := make(chan error, 1)
+			go member.NewConnection(ctx, accepted, adapter.InboundContext{
+				FakeIP: test.fakeIP,
+				OriginDestination: M.Socksaddr{Addr: test.origin, Port: 443},
+				Destination: M.Socksaddr{Fqdn: "service.test", Port: 443},
+			}, func(err error) { done <- err })
+			_, _ = client.Write(raw)
+			select {
+			case err = <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("DNS-bound VPN admission did not finish")
+			}
+			if test.wantDial {
+				if err != nil || vpn.calls != 1 || vpn.destination.String() != "service.test:443" ||
+					!bytes.Equal(raw, manager.forwarded) {
+					t.Fatal("the approved DNS name and original TLS bytes must reach the VPN")
+				}
+			} else if err == nil || vpn.calls != 0 {
+				t.Fatal("a connection without the exact DNS binding reached the VPN")
 			}
 		})
 	}

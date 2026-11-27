@@ -83,6 +83,26 @@ func (r *abstractDefaultRule) Close() error {
 }
 
 func (r *abstractDefaultRule) Match(metadata *adapter.InboundContext) bool {
+	return r.matchWithCatalogAuthority(metadata, false)
+}
+
+func (r *abstractDefaultRule) matchWithCatalogAuthority(metadata *adapter.InboundContext, probe bool) bool {
+	window := r.catalogWindow
+	if !probe && window != nil && window.leasedTraffic && window.lease != nil {
+		if domain, dnsBound := window.lease.BoundVPNDomain(metadata); dnsBound {
+			if domain == "" {
+				return false
+			}
+			previousDomain, previousIPVersion := metadata.Domain, metadata.IPVersion
+			metadata.Domain = domain
+			if metadata.OriginDestination.Addr.Is4() {
+				metadata.IPVersion = 4
+			} else {
+				metadata.IPVersion = 6
+			}
+			defer func() { metadata.Domain, metadata.IPVersion = previousDomain, previousIPVersion }()
+		}
+	}
 	// Lifetime is an admission gate, never a condition that invert can reverse.
 	if r.catalogWindow != nil && !r.catalogWindow.active() {
 		r.catalogWindow.observeScopedBypass(metadata)

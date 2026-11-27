@@ -33,6 +33,7 @@ type catalogRuleWindow struct {
 	leaseGroup    *smartaccess.ServiceLeaseGroup
 	domainMatch   *DomainItem
 	probeCurrent  func(string) bool
+	leasedTraffic bool
 	probeDNS      bool
 	probeServer   string
 	dnsTransports adapter.DNSTransportManager

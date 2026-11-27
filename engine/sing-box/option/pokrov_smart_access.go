@@ -12,6 +12,8 @@ type PokrovSmartAccessOutboundOptions struct {
 	RelayConnectPolicy *PokrovRelayConnectPolicy `json:"relay_connect_policy,omitempty"`
 	// Only a host-verified external provider with an exact-domain lease may set this.
 	ExternalECHOuterSNI bool `json:"external_ech_outer_sni,omitempty"`
+	// A managed VPN detour carries TLS to an exact DNS-bound destination.
+	DNSBoundVPN bool `json:"dns_bound_vpn,omitempty"`
 	Domains []PokrovSmartAccessDomain `json:"domains"`
 	MaxNewConnectionsPerMinute int `json:"max_new_connections_per_minute"`
 	MaxConcurrentConnections int `json:"max_concurrent_connections"`

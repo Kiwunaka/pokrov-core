@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/buf"
@@ -47,6 +48,7 @@ type Outbound struct {
 	serviceGroup *ServiceLeaseGroup // Shared by service route and DNS windows.
 	domains []option.PokrovSmartAccessDomain
 	externalECHOuterSNI bool
+	vpnDetour string
 	lease *leaseAuthorization
 	leases map[string]*leaseAuthorization
 	maxNew, maxConcurrent int
@@ -110,12 +112,15 @@ func NewOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag
 		seenRelay[relay] = true
 		relays = append(relays, M.Socksaddr{Addr: relay, Port: 443})
 	}
-	if options.Detour != "" { return nil, errScope }
+	if options.DNSBoundVPN != (options.Detour != "") ||
+		(options.DNSBoundVPN && (options.Detour == tag || options.ExternalECHOuterSNI || options.RelayConnectPolicy != nil)) {
+		return nil, errScope
+	}
 	seen := make(map[option.PokrovSmartAccessDomain]bool)
 	for _, domain := range options.Domains {
 		name, err := normalizeDomain(domain.Name)
 		if err != nil || name != domain.Name || (domain.Match != "exact" && domain.Match != "suffix") || seen[domain] ||
-			(options.ExternalECHOuterSNI && domain.Match != "exact") {
+			((options.ExternalECHOuterSNI || options.DNSBoundVPN) && domain.Match != "exact") {
 			return nil, errScope
 		}
 		seen[domain] = true
@@ -126,11 +131,16 @@ func NewOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag
 	if err != nil { return nil, errScope }
 	manager := service.FromContext[adapter.ConnectionManager](ctx)
 	if manager == nil { return nil, errLease }
+	var dependencies []string
+	if options.DNSBoundVPN {
+		dependencies = []string{options.Detour}
+	}
 	return &Outbound{
-		Adapter: outbound.NewAdapter(Type, tag, []string{N.NetworkTCP}, nil), ctx: ctx, dialer: transport, connection: manager,
+		Adapter: outbound.NewAdapter(Type, tag, []string{N.NetworkTCP}, dependencies), ctx: ctx, dialer: transport, connection: manager,
 		relays: relays, relayPolicy: options.RelayConnectPolicy, relayStates: make([]relayConnectState, len(relays)),
 		domains: append([]option.PokrovSmartAccessDomain(nil), options.Domains...),
 		externalECHOuterSNI: options.ExternalECHOuterSNI,
+		vpnDetour: options.Detour,
 		lease: lease, leases: map[string]*leaseAuthorization{lease.id: lease},
 		maxNew: options.MaxNewConnectionsPerMinute, maxConcurrent: options.MaxConcurrentConnections,
 		flows: make(map[*leaseFlow]struct{}),
@@ -141,6 +151,16 @@ func (h *Outbound) Start() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed { return errLease }
+	if h.vpnDetour != "" {
+		manager := service.FromContext[adapter.OutboundManager](h.ctx)
+		if manager == nil {
+			return errScope
+		}
+		target, found := manager.Outbound(h.vpnDetour)
+		if !found || target.Type() != C.TypeVLESS {
+			return errScope
+		}
+	}
 	return nil
 }
 
@@ -253,7 +273,7 @@ func (h *Outbound) RevokeLease(leaseID string, terminateActive bool) bool {
 	return true
 }
 
-// A caller cannot bypass ClientHello admission by using this as a raw dialer.
+// The outbound requires a scoped flow and is unavailable as a general dialer.
 func (h *Outbound) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) { return nil, errScope }
 func (h *Outbound) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) { return nil, errScope }
 
@@ -283,6 +303,26 @@ func (h *Outbound) allows(name string) bool {
 		if name == domain.Name || (domain.Match == "suffix" && strings.HasSuffix(name, "."+domain.Name)) { return true }
 	}
 	return false
+}
+
+// BoundVPNDomain returns the name that Core assigned to the original DNS
+// address. Sniffing may populate Domain or rewrite Destination after lookup.
+func (h *Outbound) BoundVPNDomain(metadata *adapter.InboundContext) (string, bool) {
+	if h.vpnDetour == "" {
+		return "", false
+	}
+	if !metadata.FakeIP || !metadata.OriginDestination.Addr.IsValid() {
+		return "", true
+	}
+	manager := service.FromContext[adapter.DNSTransportManager](h.ctx)
+	if manager == nil || manager.FakeIP() == nil {
+		return "", true
+	}
+	name, ok := manager.FakeIP().Store().Lookup(metadata.OriginDestination.Addr)
+	if !ok || !h.allows(name) {
+		return "", true
+	}
+	return name, true
 }
 
 func (h *Outbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -327,7 +367,13 @@ func (h *Outbound) newConnection(ctx context.Context, conn net.Conn, metadata ad
 		N.CloseOnHandshakeFailure(flow, finish, errScope)
 		return
 	}
-	raw, serverName, err := readClientHello(flow, h.externalECHOuterSNI)
+	raw, serverName, err := readClientHello(flow, h.externalECHOuterSNI || h.vpnDetour != "")
+	if h.vpnDetour != "" && probe == nil {
+		serverName, _ = h.BoundVPNDomain(&metadata)
+	}
+	if h.vpnDetour != "" && probe != nil {
+		serverName = metadata.Destination.Fqdn
+	}
 	if err != nil || !h.allows(serverName) {
 		if errors.Is(err, errECHUnsupported) {
 			h.recordProbeFailure(flow.authorization, urltest.ProbeStageTLS)
@@ -340,7 +386,12 @@ func (h *Outbound) newConnection(ctx context.Context, conn net.Conn, metadata ad
 	h.mu.Unlock()
 	if !allowed { N.CloseOnHandshakeFailure(flow, finish, errLease); return }
 	dialCtx, stopDial := context.WithDeadline(flowCtx, connectDeadline)
-	remote, err := h.connectRelay(dialCtx, flow.authorization)
+	var remote net.Conn
+	if h.vpnDetour != "" {
+		remote, err = h.dialer.DialContext(dialCtx, N.NetworkTCP, M.Socksaddr{Fqdn: serverName, Port: 443})
+	} else {
+		remote, err = h.connectRelay(dialCtx, flow.authorization)
+	}
 	stopDial()
 	if err != nil {
 		if probe != nil { probe.connectError = err }
