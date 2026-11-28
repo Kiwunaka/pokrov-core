@@ -45,6 +45,10 @@ func TestFirstProviderQARuntimeControlBoundary(t *testing.T) {
 	if smartAccessRuntimeCapability.MatchString(qaCapability) {
 		t.Fatal("QA capability was reclassified as ordinary authority")
 	}
+	catalogExpiry := now.Add(time.Hour)
+	if got := worker.restrictionExpiry(catalogExpiry); !got.Equal(now.Add(5 * time.Minute)) {
+		t.Fatalf("QA recovery outlasts its permit: %v", got)
+	}
 	response := func(capability, platform, action, reason string) []byte {
 		binding := sha256.Sum256([]byte("pokrov-smart-access-runtime-binding-v1\x00" + nonce + "\x00" + capability))
 		payload := map[string]string{
@@ -96,6 +100,9 @@ func TestFirstProviderQARuntimeControlBoundary(t *testing.T) {
 	ordinary, err := parse()
 	if err != nil {
 		t.Fatal("ordinary Android runtime control changed:", err)
+	}
+	if got := ordinary.restrictionExpiry(catalogExpiry); !got.Equal(catalogExpiry) {
+		t.Fatalf("ordinary recovery lost the catalog expiry: %v", got)
 	}
 	if _, _, ok := ordinary.verify(response(standardCapability, "android", "none", "current"), nonce, now, now); !ok {
 		t.Fatal("ordinary signed runtime control changed")

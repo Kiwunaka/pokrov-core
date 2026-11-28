@@ -72,6 +72,14 @@ type smartAccessRuntimeDecision struct {
 	deadline time.Time
 }
 
+func (worker *smartAccessRuntimeControlWorker) restrictionExpiry(profileExpiry time.Time) time.Time {
+	// A first-provider worker can restrict only its non-renewable test permit.
+	if smartAccessFirstProviderQACapability.MatchString(worker.config.Capability) && worker.expires.Before(profileExpiry) {
+		return worker.expires
+	}
+	return profileExpiry
+}
+
 // Decode exact object shapes, including duplicate/unknown field rejection.
 // Do not return decoder errors: they can contain a supplied credential or body.
 func smartAccessControlObject(raw []byte, fields ...string) (map[string]json.RawMessage, bool) {
@@ -188,7 +196,8 @@ func (s *StartedService) ConfigureSmartAccessRuntimeControl(profileDigest, raw, 
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	journal, err := smartAccessRestrictionStore(storageDirectory)
 	if err != nil { return false, err }
-	journalGeneration, err := journal.begin(worker.config.ProfileDigest, worker.config.CatalogSHA256, instance.smartAccessRestrictionExpires)
+	journalGeneration, err := journal.begin(worker.config.ProfileDigest, worker.config.CatalogSHA256,
+		worker.restrictionExpiry(instance.smartAccessRestrictionExpires))
 	if err != nil { return false, err }
 	worker.journal, worker.journalGeneration = journal, journalGeneration
 	ctx, cancel := context.WithDeadline(instance.ctx, worker.deadline)
