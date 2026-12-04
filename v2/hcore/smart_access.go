@@ -58,6 +58,18 @@ func ProbeRuntimeEgress(tag string, timeout time.Duration, interrupted func() bo
 	return healthy, err
 }
 
+func ConnectionSpeedTest(interrupted func() bool) (string, error) {
+	if !static.lock.TryLock() {
+		return "", errors.New("speed_test_unavailable")
+	}
+	started := static.StartedService
+	static.lock.Unlock()
+	if started == nil {
+		return "", errors.New("speed_test_unavailable")
+	}
+	return started.ConnectionSpeedTest(interrupted)
+}
+
 func ConfigureSmartAccessRuntimeControl(profileDigest, configJSON string) (bool, error) {
 	static.lock.Lock()
 	defer static.lock.Unlock()

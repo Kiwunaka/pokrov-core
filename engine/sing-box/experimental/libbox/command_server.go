@@ -231,6 +231,14 @@ type RuntimeProbeCancellation interface {
 	IsCancelled() bool
 }
 
+// ConnectionSpeedTest returns the measurements for the current full tunnel.
+func (s *CommandServer) ConnectionSpeedTest(cancellation RuntimeProbeCancellation) (string, error) {
+	if cancellation == nil {
+		return "", E.New("missing speed test owner")
+	}
+	return s.StartedService.ConnectionSpeedTest(cancellation.IsCancelled)
+}
+
 // ProbeRuntimeEgress checks a selected group or endpoint within 1..15000ms.
 // It cancels the probe context and joins its callback watcher, not the active
 // transport's shared workers. Late results cannot settle another invocation.

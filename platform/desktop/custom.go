@@ -654,6 +654,15 @@ func pokrovCoreProbeRuntimeEgressV1(tag *C.char, timeoutMs C.int, callback C.pok
 		func() bool { return C.pokrov_core_is_interrupted_v1(callback, owner) != 0 }))
 }
 
+//export pokrovCoreConnectionSpeedTestV1
+func pokrovCoreConnectionSpeedTestV1(callback C.pokrov_core_interrupted_v1, owner unsafe.Pointer) *C.char {
+	result, err := hcore.ConnectionSpeedTest(func() bool { return C.pokrov_core_is_interrupted_v1(callback, owner) != 0 })
+	if err != nil {
+		return C.CString("")
+	}
+	return C.CString(result)
+}
+
 //export pokrovCoreProbeCandidateV1
 func pokrovCoreProbeCandidateV1(config *C.char, probeID *C.char, timeoutMs C.int, bindInterface *C.char, callback C.pokrov_core_interrupted_v1, owner unsafe.Pointer) *C.char {
 	if config == nil || probeID == nil || bindInterface == nil || C.GoString(bindInterface) == "" {
