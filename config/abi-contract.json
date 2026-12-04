@@ -48,6 +48,7 @@
       "pokrovCoreResetNetworkV1",
       "pokrovCoreProbeSelectedOutbound",
       "pokrovCoreProbeRuntimeEgressV1",
+      "pokrovCoreConnectionSpeedTestV1",
       "pokrovCoreProbeCandidateV1",
       "pokrovCoreCancelCandidateProbeV1",
       "pokrovCoreAcknowledgeSmartAccessRestrictions",
