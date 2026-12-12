@@ -16,6 +16,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/pokrov/room"
 	"github.com/sagernet/sing-box/protocol/tuic"
 	qtls "github.com/sagernet/sing-quic"
 	"github.com/sagernet/sing-quic/hysteria"
@@ -80,12 +81,18 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
 		Context:          ctx,
 		Options:          options.DialerOptions,
-		RemoteIsDomain:   options.ServerIsDomain() || realmSTUNServersIsDomain,
+		RemoteIsDomain:   options.PokrovRoom == nil && (options.ServerIsDomain() || realmSTUNServersIsDomain),
 		ResolverOnDetour: realmSTUNServersIsDomain,
 		NewDialer:        realmSTUNServersIsDomain,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if options.PokrovRoom != nil {
+		outboundDialer, err = room.NewDialer(ctx, options)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var realmOptions *realm.Options
 	if options.Realm != nil {

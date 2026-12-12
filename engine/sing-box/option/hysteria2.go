@@ -207,7 +207,16 @@ type Hysteria2MasqueradeString struct {
 	Content    string               `json:"content"`
 }
 
+// A room is provisioned for a single installation. Executables are selected
+// by the host, never by profile material.
+type PokrovRoomOptions struct {
+	Provider   string `json:"provider"`
+	Invitation string `json:"invitation"`
+	Pairing    string `json:"pairing"`
+}
+
 type Hysteria2OutboundOptions struct {
+	PokrovRoom *PokrovRoomOptions `json:"pokrov_room,omitempty"`
 	DialerOptions
 	ServerOptions
 	ServerPorts    badoption.Listable[string] `json:"server_ports,omitempty"`

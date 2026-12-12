@@ -3,7 +3,8 @@ param(
   [string]$CCompiler = "x86_64-w64-mingw32-gcc",
   [string]$OutputDirectory,
   [string]$CronetLibrary,
-  [string]$SlipstreamClient
+  [string]$SlipstreamClient,
+  [string]$RoomDirectory
 )
 
 $ErrorActionPreference = "Stop"
@@ -75,6 +76,12 @@ $tags = @(
   "with_purego"
 )
 if ($SlipstreamClient) { $tags += "with_slipstream" }
+if ($RoomDirectory) {
+  if (!$SlipstreamClient) { throw 'Room support requires the installed native client directory.' }
+  $RoomDirectory = (Resolve-Path -LiteralPath $RoomDirectory).Path
+  if (!(Test-Path -LiteralPath "$RoomDirectory/pokrov-room.exe" -PathType Leaf)) { throw 'Room client missing.' }
+  $tags += "with_room"
+}
 $tags = $tags -join ","
 
 $previousGoos = $env:GOOS
@@ -189,5 +196,12 @@ if ($SlipstreamClient) {
     -Destination (Join-Path $OutputDirectory 'slipstream-LICENSE.txt')
 }
 
+if ($RoomDirectory) {
+  foreach ($name in 'pokrov-room.exe','OpenFlux-LICENSE.txt','SCTP-LICENSE.txt') {
+    if ((Join-Path $RoomDirectory $name) -ne (Join-Path $OutputDirectory $name)) {
+      Copy-Item -Force -LiteralPath (Join-Path $RoomDirectory $name) -Destination (Join-Path $OutputDirectory $name)
+    }
+  }
+}
 Get-FileHash -Algorithm SHA256 -LiteralPath $outputPath, $cronetOutput |
   Select-Object Path, Hash
