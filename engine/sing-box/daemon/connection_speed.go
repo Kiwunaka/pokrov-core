@@ -47,7 +47,9 @@ func (s *StartedService) ConnectionSpeedTest(interrupted func() bool) (string, e
 		return "", errors.New("speed_test_unavailable")
 	}
 
-	ctx, cancel := context.WithTimeout(instance.ctx, 25*time.Second)
+	// The upload and download share a deadline. At 1 Mbit/s the 4 MB
+	// transfer alone takes 32 seconds, before the initial connection.
+	ctx, cancel := context.WithTimeout(instance.ctx, 55*time.Second)
 	defer cancel()
 	if interrupted != nil {
 		if interrupted() {
