@@ -14,7 +14,7 @@ $patches = @('pokrov-local-io.patch', 'pokrov-active-poll.patch', 'pokrov-multip
 $lastPatch = Join-Path $root "third_party/slipstream/$($patches[-1])"
 & git -C $SourceDirectory apply --reverse --check $lastPatch *> $null
 if ($LASTEXITCODE -eq 0) { $patches = @() }
-$patches += 'pokrov-dns-reorder.patch'
+$patches += 'pokrov-dns-reorder.patch', 'pokrov-queued-upload.patch'
 foreach ($name in $patches) {
   $patch = Join-Path $root "third_party/slipstream/$name"
   & git -C $SourceDirectory apply --reverse --check $patch *> $null

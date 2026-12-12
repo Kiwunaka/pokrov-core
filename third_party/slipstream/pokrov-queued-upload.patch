@@ -1,0 +1,38 @@
+diff --git a/crates/slipstream-ffi/cc/slipstream_mixed_cc.c b/crates/slipstream-ffi/cc/slipstream_mixed_cc.c
+index 537a66d..c2c1dc1 100644
+--- a/crates/slipstream-ffi/cc/slipstream_mixed_cc.c
++++ b/crates/slipstream-ffi/cc/slipstream_mixed_cc.c
+@@ -48,6 +48,18 @@ static void slipstream_mixed_cc_init(picoquic_cnx_t* cnx, picoquic_path_t* path_
+     }
+ }
+-
++
++static int slipstream_upload_pending(const picoquic_cnx_t* cnx, size_t mtu)
++{
++    for (const picoquic_stream_head_t* s = cnx->first_output_stream; s != NULL; s = s->next_output_stream) {
++        const picoquic_stream_queue_node_t* q = s->send_queue;
++        if (q != NULL && s->sent_offset < s->maxdata_remote &&
++            (q->next_stream_data != NULL || q->length > q->offset + mtu)) {
++            return 1;
++        }
++    }
++    return 0;
++}
++
+ static void slipstream_mixed_cc_notify(
+     picoquic_cnx_t* cnx,
+     picoquic_path_t* path_x,
+@@ -56,6 +68,13 @@ static void slipstream_mixed_cc_notify(
+     uint64_t current_time)
+ {
+     picoquic_congestion_algorithm_t const* alg = slipstream_select_cc(path_x);
++    /* The pinned CUBIC variants share their state and pacing. A full query
++     * has a different base RTT than a receive poll. Use loss-based CUBIC
++     * while sending queued stream data, then resume delay-based polling. */
++    if (cnx->client_mode && alg == picoquic_dcubic_algorithm && slipstream_cc_override == NULL &&
++        cnx->data_sent < cnx->maxdata_remote && slipstream_upload_pending(cnx, path_x->send_mtu)) {
++        alg = picoquic_cubic_algorithm;
++    }
+     if (alg != NULL && alg->alg_notify != NULL) {
+         alg->alg_notify(cnx, path_x, notification, ack_state, current_time);
+     }

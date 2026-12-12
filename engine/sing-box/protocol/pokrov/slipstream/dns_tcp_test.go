@@ -218,7 +218,8 @@ func TestTCPDNSRejectsAReplyForAnotherQuestion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := exchangeTCPDNS(client, request); err == nil {
+	pool := &tcpDNSPool{ctx: context.Background(), replies: make(chan []byte, 1)}
+	if _, err := pool.exchange(client, []tcpDNSRequest{request}); err == nil {
 		t.Fatal("accepted a reply for another question")
 	}
 }
@@ -284,5 +285,50 @@ func TestTCPDNSFullQueueDoesNotBlockOtherResolver(t *testing.T) {
 	payload, _, valid := auth.openDNS(dnsReply, buffer[:size])
 	if !valid || len(payload) < 2 || payload[0] != 1 {
 		t.Fatal("healthy path reply lost its authenticated path identity")
+	}
+}
+
+func TestTCPDNSUploadRepliesOutOfOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	stop := context.AfterFunc(ctx, func() { client.Close() })
+	defer stop()
+
+	var batch [3]tcpDNSRequest
+	for i := range batch {
+		q := new(dns.Msg)
+		q.SetQuestion(fmt.Sprintf("upload-%d.example.test.", i), dns.TypeTXT)
+		q.Id = 50 + uint16(i)
+		packet, _ := q.Pack()
+		batch[i], _ = newTCPDNSRequest(packet)
+	}
+	go func() {
+		wire := &dns.Conn{Conn: server}
+		var queries [3]*dns.Msg
+		for i := range queries {
+			q, err := wire.ReadMsg()
+			if err != nil {
+				return
+			}
+			queries[i] = q
+		}
+		wire.WriteMsg(new(dns.Msg).SetReply(queries[2]))
+		wire.WriteMsg(new(dns.Msg).SetReply(queries[0]))
+		server.Close()
+	}()
+	p := &tcpDNSPool{ctx: ctx, replies: make(chan []byte, len(batch))}
+	left, err := p.exchange(client, batch[:])
+	if err == nil || len(left) != 1 || left[0].originalID != 51 || len(p.replies) != 2 {
+		t.Fatal("only the unanswered request should be retried after a partial batch", err)
+	}
+	for _, i := range []int{2, 0} {
+		var reply dns.Msg
+		if reply.Unpack(<-p.replies) != nil || reply.Id != 50+uint16(i) ||
+			reply.Question[0].Name != fmt.Sprintf("upload-%d.example.test.", i) {
+			t.Fatal("reordered reply lost its request identity")
+		}
 	}
 }

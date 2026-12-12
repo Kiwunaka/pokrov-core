@@ -24,20 +24,20 @@
       "android_features": "openssl-vendored,picoquic-minimal-build",
       "windows_amd64": {
         "size": 5696512,
-        "sha256": "d058d4b5a073d5d674c6ecbcb742e19b5c8b4794eeb786f5f2ba3ffdc9f1be41"
+        "sha256": "567694dfa2b2255c3eb76a3a4fbf4c74b38ee6b51efa703d0f03f279301cf33e"
       },
       "android": {
         "armeabi-v7a": {
-          "size": 4144488,
-          "sha256": "368d1cbe79fba4eb4d85fa38270515ac729e9f9cfd3b356fd880c4ffc8916618"
+          "size": 4140776,
+          "sha256": "100c5fd993c9aaa3f876d93ae5aa7edb7e9918decbd8abe59b30b9fcc74ad704"
         },
         "arm64-v8a": {
-          "size": 6153112,
-          "sha256": "67f57480f902331fb58193a583aba460f4a3e8633c8c1975e67d67ae71103258"
+          "size": 6153624,
+          "sha256": "51d80a534d9bdb35065dc795ad0085b81dec0e0141037445d865c3d794a975d7"
         },
         "x86_64": {
-          "size": 6794656,
-          "sha256": "2e625792a94e7ea141b3867b63cf24269798a8314d61d61f946ad3c0ab150bc8"
+          "size": 6794912,
+          "sha256": "1b5312761206c1ba4da80bccf8544f91a7bee9a05cc6053ae7ef3d236771a66f"
         }
       }
     },

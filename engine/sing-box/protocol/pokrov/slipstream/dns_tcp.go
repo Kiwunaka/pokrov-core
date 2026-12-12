@@ -20,29 +20,31 @@ import (
 )
 
 const (
+	tcpDNSBatchLimit      = 4
 	tcpDNSInitialWorkers  = 8
 	tcpDNSMaxWorkers      = 112
 	tcpDNSAndroidWorkers  = 32
 	tcpDNSProviderWorkers = 16
 )
 
-// Each connection owns one outstanding request. A resolver closing or limiting
-// a pipelined connection must not strand the native client's other DNS queries.
+// Each worker owns a reusable connection. Mobile clients can send a short
+// batch on that connection when other questions are already queued.
 type tcpDNSPool struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	dialer      N.Dialer
-	destination M.Socksaddr
-	jobs        chan tcpDNSRequest
-	replies     chan []byte
-	done        chan struct{}
-	inflight    atomic.Int32
-	mu          sync.Mutex
-	workers     int
-	maxWorkers  int
-	closed      bool
-	connections map[net.Conn]struct{}
-	wait        sync.WaitGroup
+	ctx           context.Context
+	cancel        context.CancelFunc
+	dialer        N.Dialer
+	destination   M.Socksaddr
+	jobs          chan tcpDNSRequest
+	replies       chan []byte
+	done          chan struct{}
+	inflight      atomic.Int32
+	mobileBatches bool
+	mu            sync.Mutex
+	workers       int
+	maxWorkers    int
+	closed        bool
+	connections   map[net.Conn]struct{}
+	wait          sync.WaitGroup
 }
 
 func newTCPDNSPool(ctx context.Context, dialer N.Dialer, destination M.Socksaddr, seed net.Conn) *tcpDNSPool {
@@ -50,16 +52,19 @@ func newTCPDNSPool(ctx context.Context, dialer N.Dialer, destination M.Socksaddr
 	// ISP resolvers can close the entire pool when too many connections open.
 	// The larger budget is verified on the supported public Yandex resolvers.
 	maxWorkers := tcpDNSProviderWorkers
+	mobileBatches := false
 	if destination.Port == 53 && (destination.Addr == netip.MustParseAddr("77.88.8.8") || destination.Addr == netip.MustParseAddr("77.88.8.1") || destination.Addr == netip.MustParseAddr("77.88.8.88") || destination.Addr == netip.MustParseAddr("77.88.8.2")) {
 		maxWorkers = tcpDNSMaxWorkers
 		// The mobile client shares its socket budget across all resolver pools.
 		if runtime.GOOS == "android" {
 			maxWorkers = tcpDNSAndroidWorkers
+			mobileBatches = true
 		}
 	}
 	p := &tcpDNSPool{ctx: ctx, cancel: cancel, dialer: dialer, destination: destination,
 		jobs: make(chan tcpDNSRequest, 2*maxWorkers), replies: make(chan []byte, maxWorkers), maxWorkers: maxWorkers,
 		done: make(chan struct{}), connections: map[net.Conn]struct{}{seed: {}}}
+	p.mobileBatches = mobileBatches
 	p.startWorker(seed)
 	for range tcpDNSInitialWorkers - 1 {
 		p.startWorker(nil)
@@ -178,63 +183,149 @@ func (p *tcpDNSPool) connect() (net.Conn, error) {
 func (p *tcpDNSPool) work(connection net.Conn) {
 	defer p.wait.Done()
 	defer func() { p.release(connection) }()
+	var batch [tcpDNSBatchLimit]tcpDNSRequest
+	limit := 1
+	if p.mobileBatches {
+		limit = len(batch)
+	}
+	verified := 0
 	for {
-		var request tcpDNSRequest
 		select {
 		case <-p.ctx.Done():
 			return
-		case request = <-p.jobs:
+		case batch[0] = <-p.jobs:
 		}
-		p.inflight.Add(1)
-		for attempt := 0; attempt < 2 && p.ctx.Err() == nil; attempt++ {
-			var err error
-			if connection == nil {
-				connection, err = p.connect()
-				if err != nil {
-					continue
+		pending := batch[:1]
+		// Full data queries use the native 240-character budget. Keep receive
+		// polls in pairs and never wait for more work before writing a batch.
+		if limit > 1 && connection != nil {
+			size := limit
+			if len(batch[0].question.Name) < 240 {
+				size = min(size, 2)
+			}
+		collect:
+			for len(pending) < size {
+				select {
+				case batch[len(pending)] = <-p.jobs:
+					pending = batch[:len(pending)+1]
+				default:
+					break collect
 				}
 			}
-			reply, err := exchangeTCPDNS(connection, request)
+		}
+		n := len(pending)
+		p.inflight.Add(int32(n))
+		attempts := 2
+		if n > 1 {
+			var err error
+			pending, err = p.exchange(connection, pending)
 			if err != nil {
+				// A connection can close after many valid batches. Only reduce the
+				// limit for this worker when the batch size was not proven yet.
+				if n > verified {
+					limit = n - 1
+				}
+				verified = 0
 				p.release(connection)
 				connection = nil
-				continue
+				attempts = 1
+			} else {
+				verified = max(verified, n)
 			}
-			select {
-			case p.replies <- reply:
-			case <-p.ctx.Done():
-			}
-			break
 		}
-		p.inflight.Add(-1)
+		for len(pending) > 0 {
+			for attempt := 0; attempt < attempts && p.ctx.Err() == nil; attempt++ {
+				var err error
+				if connection == nil {
+					connection, err = p.connect()
+					if err != nil {
+						continue
+					}
+				}
+				if _, err = p.exchange(connection, pending[:1]); err == nil {
+					break
+				}
+				p.release(connection)
+				connection = nil
+				verified = 0
+			}
+			pending = pending[1:]
+		}
+		p.inflight.Add(-int32(n))
 	}
 }
 
-func exchangeTCPDNS(connection net.Conn, request tcpDNSRequest) ([]byte, error) {
+func findTCPDNS(pending []tcpDNSRequest, id uint16) int {
+	for i, req := range pending {
+		if binary.BigEndian.Uint16(req.frame[2:4]) == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// Replies may arrive in any order. Keep unanswered questions for a serial retry.
+func (p *tcpDNSPool) exchange(connection net.Conn, pending []tcpDNSRequest) ([]tcpDNSRequest, error) {
 	if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		return nil, err
+		return pending, err
 	}
-	// One request per connection makes random IDs collision-free in flight.
-	id := request.frame[2:4]
-	if _, err := rand.Read(id); err != nil {
-		return nil, err
+	for i, request := range pending {
+		id := request.frame[2:4]
+		for {
+			if _, err := rand.Read(id); err != nil {
+				return pending, err
+			}
+			if findTCPDNS(pending[:i], binary.BigEndian.Uint16(id)) < 0 {
+				break
+			}
+		}
 	}
-	if err := writeTCPDNSFrame(connection, request.frame); err != nil {
-		return nil, err
+	if len(pending) == 1 {
+		if err := writeTCPDNSFrame(connection, pending[0].frame); err != nil {
+			return pending, err
+		}
+	} else {
+		// Send complete length-prefixed messages in one vectored TCP write.
+		frames := make(net.Buffers, len(pending))
+		for i, r := range pending {
+			frames[i] = r.frame
+		}
+		if _, err := frames.WriteTo(connection); err != nil {
+			return pending, err
+		}
+		if len(frames) != 0 {
+			return pending, io.ErrShortWrite
+		}
 	}
-	reply, err := readTCPDNSFrame(connection)
-	if err != nil {
-		return nil, err
+	for len(pending) > 0 {
+		reply, err := readTCPDNSFrame(connection)
+		if err != nil {
+			return pending, err
+		}
+		var message dns.Msg
+		if message.Unpack(reply) != nil || !message.Response || len(message.Question) != 1 {
+			return pending, errors.New("invalid slipstream DNS response")
+		}
+		idx := findTCPDNS(pending, message.Id)
+		if idx < 0 {
+			return pending, errors.New("unknown slipstream DNS response ID")
+		}
+		pending[0], pending[idx] = pending[idx], pending[0]
+		request := pending[0]
+		if message.Question[0].Qtype != request.question.Qtype ||
+			message.Question[0].Qclass != request.question.Qclass ||
+			!strings.EqualFold(message.Question[0].Name, request.question.Name) {
+			return pending, errors.New("slipstream DNS response mismatch")
+		}
+		binary.BigEndian.PutUint16(reply, request.originalID)
+		select {
+		case p.replies <- reply:
+			pending = pending[1:]
+		case <-p.ctx.Done():
+			return pending, p.ctx.Err()
+		}
 	}
-	var message dns.Msg
-	if message.Unpack(reply) != nil || !message.Response || message.Id != binary.BigEndian.Uint16(id) ||
-		len(message.Question) != 1 || message.Question[0].Qtype != request.question.Qtype ||
-		message.Question[0].Qclass != request.question.Qclass ||
-		!strings.EqualFold(message.Question[0].Name, request.question.Name) {
-		return nil, errors.New("slipstream DNS response mismatch")
-	}
-	binary.BigEndian.PutUint16(reply, request.originalID)
-	return reply, nil
+	return nil, nil
 }
 
 // The initial reachability probe runs before workers own the connection.
