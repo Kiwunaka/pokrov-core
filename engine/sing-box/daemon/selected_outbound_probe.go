@@ -58,6 +58,11 @@ func selectedStartupDeadlineError(err error, stage *atomic.Uint32) error {
 }
 
 func selectedStartupProbeTimeout(platform string, selected adapter.Outbound, lookup func(string) (adapter.Outbound, bool)) time.Duration {
+	// Candidate testing closes its room. The selected VPN has to join again
+	// and complete a fresh TLS exchange before the protected HTTP check.
+	if room, ok := selected.(interface{ UsesRoomRelay() bool }); ok && room.UsesRoomRelay() {
+		return 60 * time.Second
+	}
 	if selected.Type() == C.TypeWARP {
 		return 30 * time.Second
 	}
