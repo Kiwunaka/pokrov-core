@@ -5,10 +5,16 @@ param(
   [string]$GomobileBinDirectory,
   [string]$OutputDirectory,
   [switch]$Arm64Only,
-  [string]$SlipstreamNativeDirectory
+  [string]$SlipstreamNativeDirectory,
+  [string]$RoomDirectory
 )
 
 $ErrorActionPreference = "Stop"
+if ($RoomDirectory) {
+  if (!$SlipstreamNativeDirectory) { throw 'Room support requires the installed native client directory.' }
+  $RoomDirectory = (Resolve-Path -LiteralPath $RoomDirectory).Path
+  if (!(Test-Path -LiteralPath "$RoomDirectory/pokrov-room-android" -PathType Leaf)) { throw 'Room client missing.' }
+}
 $root = Split-Path -Parent $PSScriptRoot
 $release = Get-Content -Raw -LiteralPath (Join-Path $root "config\release.json") | ConvertFrom-Json
 if (-not $OutputDirectory) {
@@ -141,6 +147,7 @@ try {
     "with_conntrack"
   )
   if ($SlipstreamNativeDirectory) { $tags += "with_slipstream" }
+  if ($RoomDirectory) { $tags += "with_room" }
   $tags = $tags -join ","
 
   Push-Location $root
@@ -204,6 +211,14 @@ if ($SlipstreamNativeDirectory) {
     }
     [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,
       (Join-Path $root 'third_party/slipstream/LICENSE'), 'META-INF/licenses/slipstream/LICENSE') | Out-Null
+    if ($RoomDirectory) {
+      [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,
+        "$RoomDirectory/pokrov-room-android", 'jni/arm64-v8a/libpokrov_room.so') | Out-Null
+      foreach ($license in 'OpenFlux-LICENSE.txt','SCTP-LICENSE.txt') {
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,
+          "$RoomDirectory/$license", "assets/licenses/$license") | Out-Null
+      }
+    }
   } finally {
     $archive.Dispose()
   }
