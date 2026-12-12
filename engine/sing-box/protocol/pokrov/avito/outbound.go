@@ -31,7 +31,7 @@ func RegisterOutbound(registry *outbound.Registry) {
 type Outbound struct {
 	outbound.Adapter
 	ctx    context.Context
-	cancel context.CancelFunc
+	cancel context.CancelCauseFunc
 	dialer N.Dialer
 	rooms  []string
 	key    string
@@ -67,7 +67,7 @@ func NewOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancelCause(ctx)
 	return &Outbound{
 		Adapter: outbound.NewAdapterWithDialerOptions("avito", tag, []string{N.NetworkTCP}, options.DialerOptions),
 		ctx:     ctx, cancel: cancel, dialer: d, rooms: append([]string(nil), options.Rooms...),
@@ -78,7 +78,7 @@ func NewOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag
 func (h *Outbound) session() (*transport.Session, *tunnel.TCPTunnel, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if err := h.ctx.Err(); err != nil {
+	if err := context.Cause(h.ctx); err != nil {
 		return nil, nil, err
 	}
 	if h.peer != nil {
@@ -90,7 +90,7 @@ func (h *Outbound) session() (*transport.Session, *tunnel.TCPTunnel, error) {
 	if err != nil {
 		return nil, nil, errors.New("could not initialize Avito session")
 	}
-	link := newCarrier(h.ctx, h.rooms, func(ctx context.Context, network, address string) (net.Conn, error) {
+	link := newCarrier(h.ctx, h.cancel, h.rooms, func(ctx context.Context, network, address string) (net.Conn, error) {
 		return h.dialer.DialContext(ctx, network, M.ParseSocksaddr(address))
 	})
 	if err := peer.AddTransport("avito", link, h.key, "pokrov-avito", 100); err != nil {
@@ -130,12 +130,12 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	stop := context.AfterFunc(h.ctx, cancel)
-	defer stop()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for !peer.IsConnected() {
 		select {
+		case <-h.ctx.Done():
+			return nil, context.Cause(h.ctx)
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-ticker.C:
@@ -158,6 +158,8 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		}
 	}()
 	select {
+	case <-h.ctx.Done():
+		return nil, context.Cause(h.ctx)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case r := <-dialed:
@@ -170,7 +172,7 @@ func (h *Outbound) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, e
 }
 
 func (h *Outbound) Close() error {
-	h.cancel()
+	h.cancel(nil)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.peer == nil {

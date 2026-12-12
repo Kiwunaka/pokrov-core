@@ -23,13 +23,13 @@ type carrier struct {
 	stripe *transport.StripedTransport
 }
 
-func newCarrier(ctx context.Context, rooms []string, dial dialContext) *carrier {
+func newCarrier(ctx context.Context, stopPair context.CancelCauseFunc, rooms []string, dial dialContext) *carrier {
 	ctx, cancel := context.WithCancel(ctx)
 	c := &carrier{
 		BaseTransport: transport.NewBaseTransport(transport.DefaultConfig()),
 		cancel:        cancel,
-		tx:            avitoWS{roomID: rooms[1], ctx: ctx, dial: dial, wake: make(chan struct{}, 1), sendQueue: make(chan []byte, 256)},
-		rx:            avitoWS{roomID: rooms[0], ctx: ctx, dial: dial},
+		tx:            avitoWS{roomID: rooms[1], ctx: ctx, dial: dial, stopPair: stopPair, wake: make(chan struct{}, 1), sendQueue: make(chan []byte, 256)},
+		rx:            avitoWS{roomID: rooms[0], ctx: ctx, dial: dial, stopPair: stopPair},
 	}
 	c.stripe = newStripe(c)
 	return c

@@ -24,14 +24,16 @@ const (
 )
 
 var (
-	errRefused = errors.New("Avito room refused the subscription")
-	errStopped = errors.New("Avito transport stopped")
+	errRefused   = errors.New("Avito room refused the subscription")
+	errRoomLimit = errors.New("Avito room operation limit reached")
+	errStopped   = errors.New("Avito transport stopped")
 )
 
 type avitoWS struct {
-	roomID string
-	ctx    context.Context
-	dial   dialContext
+	roomID   string
+	ctx      context.Context
+	dial     dialContext
+	stopPair context.CancelCauseFunc
 
 	conn    *websocket.Conn
 	writeMu sync.Mutex
@@ -68,6 +70,9 @@ func (w *avitoWS) openSocket() (*websocket.Conn, error) {
 	}
 	conn, resp, err := dialer.DialContext(w.ctx, wsURL, header)
 	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusForbidden {
+			return nil, errRefused
+		}
 		// Avito answers a handshake it has too many of from one address with 429; every room backs
 		// off together, and for longer each time, or the retries keep the limit up for good.
 		if resp != nil && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) {
@@ -126,8 +131,8 @@ func (w *avitoWS) subscribe() error {
 		return fmt.Errorf("subscribe reply: %w", err)
 	}
 
-	if sub["error"] != nil {
-		return errRefused
+	if rejection := sub["error"]; rejection != nil {
+		return w.rejected(rejection, errRefused)
 	}
 
 	doc, _ := sub["data"].(map[string]interface{})
@@ -157,7 +162,7 @@ func (w *avitoWS) subscribe() error {
 			if isRoomNotFound(errMsg) {
 				w.needJoin = true // the room was never joined: run() does that, then connects again
 			}
-			return errors.New("Avito document unavailable")
+			return w.rejected(errMsg, errors.New("Avito document unavailable"))
 		}
 		w.ver = 1
 		w.docLen = 0
@@ -167,12 +172,26 @@ func (w *avitoWS) subscribe() error {
 	return nil
 }
 
+// A terminal refusal applies to both directions of this pair. Do not retry
+// either room or delay a different provider while waiting for the dial timer.
+func (w *avitoWS) rejected(reply any, fallback error) error {
+	if strings.Contains(fmt.Sprint(reply), "ERR_ROOM_OPERATION_LIMIT") {
+		w.stopPair(errRoomLimit)
+		return errRoomLimit
+	}
+	return fallback
+}
+
 func (w *avitoWS) run() {
 	delay := 100 * time.Millisecond
 	for w.ctx.Err() == nil {
 		up := time.Now()
-		_ = w.connectAndServe()
+		err := w.connectAndServe()
 		w.connected.Store(false)
+		if errors.Is(err, errRefused) {
+			w.stopPair(errRefused)
+			return
+		}
 		if w.ctx.Err() != nil {
 			return
 		}
@@ -181,9 +200,12 @@ func (w *avitoWS) run() {
 		}
 		if w.needJoin {
 			w.needJoin = false
-			if registerRoom(w.ctx, w.roomID, w.dial) == nil {
+			if err := registerRoom(w.ctx, w.roomID, w.dial); err == nil {
 				delay = 100 * time.Millisecond
 				continue
+			} else if errors.Is(err, errRefused) {
+				w.stopPair(errRefused)
+				return
 			}
 		}
 		if !sleepCtx(w.ctx, delay) {
@@ -361,7 +383,7 @@ func (w *avitoWS) sendOp(c *avitoConn, data []byte) error {
 	select {
 	case reply := <-c.ack:
 		if errMsg := reply["error"]; errMsg != nil {
-			return errors.New("Avito document update refused")
+			return w.rejected(errMsg, errors.New("Avito document update refused"))
 		}
 		if v, ok := reply["v"].(float64); ok {
 			w.ver = int(v) + 1
@@ -411,6 +433,9 @@ func registerRoom(ctx context.Context, roomID string, dial dialContext) error {
 	}
 	conn, resp, err := dialer.DialContext(ctx, wsURL, header)
 	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusForbidden {
+			return errRefused
+		}
 		if resp != nil && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) {
 			processGate.limited(parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()))
 			return fmt.Errorf("join: HTTP %d (too many connections from this address): %w", resp.StatusCode, err)
