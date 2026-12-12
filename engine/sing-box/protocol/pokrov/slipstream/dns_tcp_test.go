@@ -214,7 +214,11 @@ func TestTCPDNSRejectsAReplyForAnotherQuestion(t *testing.T) {
 	query := new(dns.Msg)
 	query.SetQuestion("requested.example.test.", dns.TypeTXT)
 	packet, _ := query.Pack()
-	if _, err := exchangeTCPDNS(client, packet); err == nil {
+	request, err := newTCPDNSRequest(packet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exchangeTCPDNS(client, request); err == nil {
 		t.Fatal("accepted a reply for another question")
 	}
 }
@@ -223,8 +227,8 @@ func TestTCPDNSFullQueueDoesNotBlockOtherResolver(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// All TCP workers can be waiting for a slow resolver while its queue fills.
-	blocked := &tcpDNSPool{ctx: ctx, cancel: cancel, done: make(chan struct{}), jobs: make(chan []byte, 1)}
-	blocked.jobs <- []byte("already queued")
+	blocked := &tcpDNSPool{ctx: ctx, cancel: cancel, done: make(chan struct{}), jobs: make(chan tcpDNSRequest, 1)}
+	blocked.jobs <- tcpDNSRequest{}
 	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 const (
 	tcpDNSInitialWorkers  = 8
 	tcpDNSMaxWorkers      = 112
+	tcpDNSAndroidWorkers  = 32
 	tcpDNSProviderWorkers = 16
 )
 
@@ -31,7 +33,7 @@ type tcpDNSPool struct {
 	cancel      context.CancelFunc
 	dialer      N.Dialer
 	destination M.Socksaddr
-	jobs        chan []byte
+	jobs        chan tcpDNSRequest
 	replies     chan []byte
 	done        chan struct{}
 	inflight    atomic.Int32
@@ -50,9 +52,13 @@ func newTCPDNSPool(ctx context.Context, dialer N.Dialer, destination M.Socksaddr
 	maxWorkers := tcpDNSProviderWorkers
 	if destination.Port == 53 && (destination.Addr == netip.MustParseAddr("77.88.8.8") || destination.Addr == netip.MustParseAddr("77.88.8.1") || destination.Addr == netip.MustParseAddr("77.88.8.88") || destination.Addr == netip.MustParseAddr("77.88.8.2")) {
 		maxWorkers = tcpDNSMaxWorkers
+		// The mobile client shares its socket budget across all resolver pools.
+		if runtime.GOOS == "android" {
+			maxWorkers = tcpDNSAndroidWorkers
+		}
 	}
 	p := &tcpDNSPool{ctx: ctx, cancel: cancel, dialer: dialer, destination: destination,
-		jobs: make(chan []byte, 2*maxWorkers), replies: make(chan []byte, maxWorkers), maxWorkers: maxWorkers,
+		jobs: make(chan tcpDNSRequest, 2*maxWorkers), replies: make(chan []byte, maxWorkers), maxWorkers: maxWorkers,
 		done: make(chan struct{}), connections: map[net.Conn]struct{}{seed: {}}}
 	p.startWorker(seed)
 	for range tcpDNSInitialWorkers - 1 {
@@ -68,15 +74,33 @@ func (p *tcpDNSPool) startWorker(connection net.Conn) {
 	go p.work(connection)
 }
 
-func (p *tcpDNSPool) Write(packet []byte) (int, error) {
+// A worker owns the frame across retries. Only the wire ID changes per attempt.
+type tcpDNSRequest struct {
+	frame      []byte
+	question   dns.Question
+	originalID uint16
+}
+
+func newTCPDNSRequest(packet []byte) (tcpDNSRequest, error) {
 	var query dns.Msg
 	if query.Unpack(packet) != nil || query.Response || len(query.Question) != 1 {
-		return 0, errors.New("invalid slipstream DNS request")
+		return tcpDNSRequest{}, errors.New("invalid slipstream DNS request")
+	}
+	frame := make([]byte, len(packet)+2)
+	binary.BigEndian.PutUint16(frame, uint16(len(packet)))
+	copy(frame[2:], packet)
+	return tcpDNSRequest{frame: frame, question: query.Question[0], originalID: query.Id}, nil
+}
+
+func (p *tcpDNSPool) Write(packet []byte) (int, error) {
+	request, err := newTCPDNSRequest(packet)
+	if err != nil {
+		return 0, err
 	}
 	select {
 	case <-p.done:
 		return 0, net.ErrClosed
-	case p.jobs <- append([]byte(nil), packet...):
+	case p.jobs <- request:
 	default:
 		// This bridge carries datagrams; QUIC retries a dropped query.
 		// One saturated resolver must not block queries to the other paths.
@@ -155,11 +179,11 @@ func (p *tcpDNSPool) work(connection net.Conn) {
 	defer p.wait.Done()
 	defer func() { p.release(connection) }()
 	for {
-		var packet []byte
+		var request tcpDNSRequest
 		select {
 		case <-p.ctx.Done():
 			return
-		case packet = <-p.jobs:
+		case request = <-p.jobs:
 		}
 		p.inflight.Add(1)
 		for attempt := 0; attempt < 2 && p.ctx.Err() == nil; attempt++ {
@@ -170,7 +194,7 @@ func (p *tcpDNSPool) work(connection net.Conn) {
 					continue
 				}
 			}
-			reply, err := exchangeTCPDNS(connection, packet)
+			reply, err := exchangeTCPDNS(connection, request)
 			if err != nil {
 				p.release(connection)
 				connection = nil
@@ -186,25 +210,16 @@ func (p *tcpDNSPool) work(connection net.Conn) {
 	}
 }
 
-func exchangeTCPDNS(connection net.Conn, packet []byte) ([]byte, error) {
-	var query dns.Msg
-	if err := query.Unpack(packet); err != nil || len(query.Question) != 1 {
-		return nil, errors.New("invalid slipstream DNS request")
-	}
+func exchangeTCPDNS(connection net.Conn, request tcpDNSRequest) ([]byte, error) {
 	if err := connection.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return nil, err
 	}
 	// One request per connection makes random IDs collision-free in flight.
-	var id [2]byte
-	if _, err := rand.Read(id[:]); err != nil {
+	id := request.frame[2:4]
+	if _, err := rand.Read(id); err != nil {
 		return nil, err
 	}
-	originalID := query.Id
-	frame := make([]byte, len(packet)+2)
-	binary.BigEndian.PutUint16(frame, uint16(len(packet)))
-	copy(frame[2:], packet)
-	copy(frame[2:4], id[:])
-	if err := writeTCPDNSFrame(connection, frame); err != nil {
+	if err := writeTCPDNSFrame(connection, request.frame); err != nil {
 		return nil, err
 	}
 	reply, err := readTCPDNSFrame(connection)
@@ -212,13 +227,13 @@ func exchangeTCPDNS(connection net.Conn, packet []byte) ([]byte, error) {
 		return nil, err
 	}
 	var message dns.Msg
-	if message.Unpack(reply) != nil || !message.Response || message.Id != binary.BigEndian.Uint16(id[:]) ||
-		len(message.Question) != 1 || message.Question[0].Qtype != query.Question[0].Qtype ||
-		message.Question[0].Qclass != query.Question[0].Qclass ||
-		!strings.EqualFold(message.Question[0].Name, query.Question[0].Name) {
+	if message.Unpack(reply) != nil || !message.Response || message.Id != binary.BigEndian.Uint16(id) ||
+		len(message.Question) != 1 || message.Question[0].Qtype != request.question.Qtype ||
+		message.Question[0].Qclass != request.question.Qclass ||
+		!strings.EqualFold(message.Question[0].Name, request.question.Name) {
 		return nil, errors.New("slipstream DNS response mismatch")
 	}
-	binary.BigEndian.PutUint16(reply, originalID)
+	binary.BigEndian.PutUint16(reply, request.originalID)
 	return reply, nil
 }
 
