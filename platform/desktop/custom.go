@@ -654,6 +654,19 @@ func pokrovCoreProbeRuntimeEgressV1(tag *C.char, timeoutMs C.int, callback C.pok
 		func() bool { return C.pokrov_core_is_interrupted_v1(callback, owner) != 0 }))
 }
 
+//export pokrovCoreTunnelTrafficV1
+func pokrovCoreTunnelTrafficV1(up, down, since *C.longlong) C.int {
+	if up == nil || down == nil || since == nil {
+		return 0
+	}
+	tx, rx, start := hcore.TunnelTraffic()
+	if start <= 0 || tx < 0 || rx < 0 {
+		return 0
+	}
+	*up, *down, *since = C.longlong(tx), C.longlong(rx), C.longlong(start)
+	return 1
+}
+
 //export pokrovCoreConnectionSpeedTestV1
 func pokrovCoreConnectionSpeedTestV1(callback C.pokrov_core_interrupted_v1, owner unsafe.Pointer) *C.char {
 	result, err := hcore.ConnectionSpeedTest(func() bool { return C.pokrov_core_is_interrupted_v1(callback, owner) != 0 })

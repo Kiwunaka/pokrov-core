@@ -20,6 +20,19 @@ import (
 	"google.golang.org/grpc"
 )
 
+// TunnelTraffic never queues behind a connection change.
+func TunnelTraffic() (up, down, since int64) {
+	if !static.lock.TryLock() {
+		return
+	}
+	manager := static.TrafficManager()
+	static.lock.Unlock()
+	if manager != nil {
+		return manager.TunnelTotal()
+	}
+	return
+}
+
 func (h *PokrovInstance) readStatus(prev *SystemInfo) *SystemInfo {
 	var message SystemInfo
 	message.Memory = int64(memory.Inuse())

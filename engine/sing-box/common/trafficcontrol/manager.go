@@ -6,6 +6,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/compatible"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common/cleanup"
 	"github.com/sagernet/sing/common/observable"
 	"github.com/sagernet/sing/common/x/list"
@@ -42,6 +43,9 @@ type Manager struct {
 	closedConnections       list.List[TrackerMetadata]
 	closedUploadTotal       int64
 	closedDownloadTotal     int64
+	tunnelClosedUp          int64
+	tunnelClosedDown        int64
+	startedAt               int64
 	closedOutboundUsage     map[string][2]int64
 
 	eventSubscriber *observable.Subscriber[ConnectionEvent]
@@ -52,6 +56,7 @@ type Manager struct {
 func NewManager(outbound adapter.OutboundManager) *Manager {
 	return &Manager{
 		outbound:            outbound,
+		startedAt:           time.Now().UnixMilli(),
 		closedOutboundUsage: make(map[string][2]int64),
 		eventSubscriber:     observable.NewSubscriber[ConnectionEvent](256),
 	}
@@ -123,18 +128,45 @@ func (m *Manager) leave(tracker Tracker) {
 }
 
 func (m *Manager) Total() (uplinkTotal int64, downlinkTotal int64) {
+	return m.totals(false)
+}
+
+// TunnelTotal counts application bytes on the resolved proxy, before
+// encapsulation. A new manager has a new counter origin even if its first
+// sample is larger than the last sample of the previous instance.
+func (m *Manager) TunnelTotal() (up, down, startedAt int64) {
+	up, down = m.totals(true)
+	return up, down, m.startedAt
+}
+
+func tunnelOutbound(kind string) bool {
+	switch kind {
+	case "", C.TypeDirect, C.TypeBlock, C.TypeDNS, C.TypeSelector, C.TypeURLTest,
+		"pokrov-local-dpi", "pokrov-telegram-ws":
+		return false
+	}
+	return true
+}
+
+func (m *Manager) totals(tunnelOnly bool) (uplinkTotal int64, downlinkTotal int64) {
 	m.closedConnectionsAccess.Lock()
 	defer m.closedConnectionsAccess.Unlock()
 	uplinkTotal = m.closedUploadTotal
 	downlinkTotal = m.closedDownloadTotal
+	if tunnelOnly {
+		uplinkTotal, downlinkTotal = m.tunnelClosedUp, m.tunnelClosedDown
+	}
+	add := func(metadata *TrackerMetadata) {
+		if !tunnelOnly || tunnelOutbound(metadata.OutboundType) {
+			uplinkTotal += metadata.Upload.Load()
+			downlinkTotal += metadata.Download.Load()
+		}
+	}
 	for element := m.closedConnections.Front(); element != nil; element = element.Next() {
-		uplinkTotal += element.Value.Upload.Load()
-		downlinkTotal += element.Value.Download.Load()
+		add(&element.Value)
 	}
 	m.connections.Range(func(_ uuid.UUID, tracker Tracker) bool {
-		metadata := tracker.Metadata()
-		uplinkTotal += metadata.Upload.Load()
-		downlinkTotal += metadata.Download.Load()
+		add(tracker.Metadata())
 		return true
 	})
 	return
@@ -169,6 +201,10 @@ func (m *Manager) retainClosedUsage(metadata *TrackerMetadata) {
 	upload, download := metadata.Upload.Load(), metadata.Download.Load()
 	m.closedUploadTotal += upload
 	m.closedDownloadTotal += download
+	if tunnelOutbound(metadata.OutboundType) {
+		m.tunnelClosedUp += upload
+		m.tunnelClosedDown += download
+	}
 	usage := m.closedOutboundUsage[metadata.Outbound]
 	usage[0] += upload
 	usage[1] += download

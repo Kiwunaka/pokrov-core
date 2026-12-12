@@ -231,6 +231,19 @@ type RuntimeProbeCancellation interface {
 	IsCancelled() bool
 }
 
+// TunnelTraffic is separate from the unfiltered status used by diagnostics.
+func (s *CommandServer) TunnelTraffic() *StatusMessage {
+	if s == nil || s.StartedService == nil {
+		return nil
+	}
+	instance := s.StartedService.Instance()
+	if instance == nil || instance.TrafficManager() == nil {
+		return nil
+	}
+	up, down, _ := instance.TrafficManager().TunnelTotal()
+	return &StatusMessage{TrafficAvailable: true, UplinkTotal: up, DownlinkTotal: down}
+}
+
 // ConnectionSpeedTest returns the measurements for the current full tunnel.
 func (s *CommandServer) ConnectionSpeedTest(cancellation RuntimeProbeCancellation) (string, error) {
 	if cancellation == nil {

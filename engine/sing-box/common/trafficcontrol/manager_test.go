@@ -56,6 +56,9 @@ func TestConnectionEventsAndOutboundUsageSurviveHistoryClear(t *testing.T) {
 	}
 	checkUsage := func() {
 		t.Helper()
+		if up, down, _ := m.TunnelTotal(); up != 0 || down != 0 {
+			t.Fatalf("direct transfer leaked into tunnel: %d / %d", up, down)
+		}
 		if upload, download := m.OutboundUsage("candidate"); upload != 3 || download != 5 {
 			t.Fatalf("lost outbound traffic: upload=%d download=%d", upload, download)
 		}
@@ -85,4 +88,44 @@ func TestConnectionEventsAndOutboundUsageSurviveHistoryClear(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("closed traffic manager left its subscriber alive")
 	}
+}
+
+type proxyOutbound struct{ testOutbound }
+
+func (proxyOutbound) Type() string { return "vless" }
+
+type proxyManager struct{ testOutboundManager }
+
+func (proxyManager) Outbound(tag string) (adapter.Outbound, bool) {
+	return proxyOutbound{}, tag == "candidate"
+}
+
+func TestTunnelTotalsSurviveCloseAndClear(t *testing.T) {
+	m := NewManager(proxyManager{})
+	if err := m.Start(adapter.StartStateInitialize); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	client, peer := net.Pipe()
+	defer peer.Close()
+	conn := m.RoutedConnection(context.Background(), client, adapter.InboundContext{}, nil, proxyOutbound{})
+	client.SetDeadline(time.Now().Add(time.Second))
+	go peer.Write([]byte("abcd"))
+	if _, err := io.ReadFull(conn, make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	_, _, start := m.TunnelTotal()
+	check := func() {
+		t.Helper()
+		if up, down, origin := m.TunnelTotal(); up != 4 || down != 0 || start <= 0 || start != origin {
+			t.Fatalf("tunnel total or origin changed: %d / %d / %d", up, down, origin)
+		}
+	}
+	check()
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	m.Clear()
+	check()
 }
