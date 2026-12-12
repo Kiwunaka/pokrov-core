@@ -42,9 +42,12 @@ var (
 
 type Outbound struct {
 	outbound.Adapter
-	logger logger.ContextLogger
-	client *hysteria2.Client
+	logger     logger.ContextLogger
+	client     *hysteria2.Client
+	pairedRoom bool
 }
+
+func (h *Outbound) UsesRoomRelay() bool { return h.pairedRoom }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.Hysteria2OutboundOptions) (adapter.Outbound, error) {
 	options.UDPFragmentDefault = true
@@ -168,9 +171,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	return &Outbound{
-		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeHysteria2, tag, networkList, options.DialerOptions),
-		logger:  logger,
-		client:  client,
+		Adapter:    outbound.NewAdapterWithDialerOptions(C.TypeHysteria2, tag, networkList, options.DialerOptions),
+		logger:     logger,
+		client:     client,
+		pairedRoom: options.PokrovRoom != nil,
 	}, nil
 }
 

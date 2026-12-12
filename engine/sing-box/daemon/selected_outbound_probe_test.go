@@ -31,6 +31,18 @@ type probeGroup struct {
 	selected atomic.Value
 }
 
+type pairedProbeLeaf struct{ probeLeaf }
+
+func (pairedProbeLeaf) UsesRoomRelay() bool { return true }
+
+func TestRoomStartupWaitsForRejoinWithoutExtendingDirectHY2(t *testing.T) {
+	direct := probeLeaf{tag: "same-tag", kind: C.TypeHysteria2}
+	if selectedStartupProbeTimeout("android", pairedProbeLeaf{direct}, nil) != time.Minute ||
+		selectedStartupProbeTimeout("android", direct, nil) != C.TCPTimeout {
+		t.Fatal("only a paired HY2 route needs room setup time")
+	}
+}
+
 func (p *probeGroup) Type() string { return C.TypeSelector }
 func (p *probeGroup) Now() string  { return p.selected.Load().(string) }
 
