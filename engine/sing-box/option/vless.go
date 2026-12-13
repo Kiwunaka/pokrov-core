@@ -15,6 +15,7 @@ type VLESSUser struct {
 }
 
 type VLESSOutboundOptions struct {
+	PokrovRoom *PokrovRoomOptions `json:"pokrov_room,omitempty"`
 	DialerOptions
 	ServerOptions
 	UUID    string      `json:"uuid"`

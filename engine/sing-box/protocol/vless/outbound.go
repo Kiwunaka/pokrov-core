@@ -12,6 +12,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/pokrov/room"
 	"github.com/sagernet/sing-box/transport/v2ray"
 	"github.com/sagernet/sing-vmess/packetaddr"
 	"github.com/sagernet/sing-vmess/vless"
@@ -44,7 +45,13 @@ type Outbound struct {
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSOutboundOptions) (adapter.Outbound, error) {
-	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
+	var outboundDialer N.Dialer
+	var err error
+	if options.PokrovRoom != nil {
+		outboundDialer, err = room.NewRTC(ctx, options)
+	} else {
+		outboundDialer, err = dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +141,9 @@ func (h *Outbound) MultiplexEnabled() bool {
 }
 
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
+	if rtc, ok := h.dialer.(*room.RTC); ok {
+		rtc.Reset()
+	}
 	if h.transport != nil {
 		h.transport.Close()
 	}
@@ -143,6 +153,9 @@ func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 }
 
 func (h *Outbound) Close() error {
+	if rtc, ok := h.dialer.(*room.RTC); ok {
+		rtc.Close()
+	}
 	return common.Close(common.PtrOrNil(h.multiplexDialer), h.transport)
 }
 

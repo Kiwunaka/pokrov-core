@@ -51,9 +51,13 @@ func NewDialer(ctx context.Context, o option.Hysteria2OutboundOptions) (N.Dialer
 	if !validProfile(o) {
 		return nil, errors.New("invalid room profile")
 	}
+	return newHelper(ctx, *o.PokrovRoom, "room")
+}
+
+func newHelper(ctx context.Context, profile option.PokrovRoomOptions, kind string) (*dialer, error) {
 	// Both helpers live in the host's immutable native library directory.
 	sibling := string(service.FromContext[slipstream.ExecutablePath](ctx))
-	name := map[string]string{"android": "libpokrov_room.so", "windows": "pokrov-room.exe"}[runtime.GOOS]
+	name := map[string]string{"android": "libpokrov_" + kind + ".so", "windows": "pokrov-" + kind + ".exe"}[runtime.GOOS]
 	if name == "" || !filepath.IsAbs(sibling) {
 		return nil, errors.New("room client unavailable")
 	}
@@ -61,7 +65,7 @@ func NewDialer(ctx context.Context, o option.Hysteria2OutboundOptions) (N.Dialer
 	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
 		return nil, errors.New("room client missing")
 	}
-	return &dialer{path, *o.PokrovRoom}, nil
+	return &dialer{path, profile}, nil
 }
 
 func (d *dialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
@@ -114,21 +118,47 @@ func (d *dialer) DialContext(ctx context.Context, network string, destination M.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	s, port, err := d.start(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			s.Close()
+		}
+	}()
+	c, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
+	if err != nil {
+		return nil, errors.New("room socket unavailable")
+	}
+	s.Conn = c
+	if _, err = fmt.Fprintln(s.input, c.LocalAddr().(*net.UDPAddr).Port); err != nil {
+		return nil, errors.New("room binding failed")
+	}
+	ok = true
+	// HY2 cancels its dial context as soon as the handshake succeeds.
+	// The returned connection now owns the worker until Close.
+	go func() { <-s.done; c.Close() }()
+	return s, nil
+}
+
+func (d *dialer) start(ctx context.Context, extra string) (*session, uint16, error) {
 	cmd := exec.Command(d.client, "-managed")
 	hideWindow(cmd)
 	input, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, errors.New("room input unavailable")
+		return nil, 0, errors.New("room input unavailable")
 	}
 	output, err := cmd.StdoutPipe()
 	if err != nil {
 		input.Close()
-		return nil, errors.New("room output unavailable")
+		return nil, 0, errors.New("room output unavailable")
 	}
 	if cmd.Start() != nil {
 		input.Close()
 		output.Close()
-		return nil, errors.New("room client failed to start")
+		return nil, 0, errors.New("room client failed to start")
 	}
 	s := &session{cmd: cmd, input: input, done: make(chan struct{})}
 	connected := false
@@ -145,31 +175,20 @@ func (d *dialer) DialContext(ctx context.Context, network string, destination M.
 		cmd.Wait()
 		close(s.done)
 	}()
-	if _, err = fmt.Fprintln(input, d.options.Invitation+"\n"+d.options.Pairing); err != nil {
-		return nil, errors.New("room setup failed")
+	if _, err = fmt.Fprintln(input, d.options.Invitation+"\n"+d.options.Pairing+extra); err != nil {
+		return nil, 0, errors.New("room setup failed")
 	}
 	var port uint16
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, 0, ctx.Err()
 	case <-time.After(35 * time.Second):
-		return nil, errors.New("room connection timed out")
+		return nil, 0, errors.New("room connection timed out")
 	case port = <-ready:
 		if port == 0 {
-			return nil, errors.New("room peer unavailable")
+			return nil, 0, errors.New("room peer unavailable")
 		}
 	}
-	c, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
-	if err != nil {
-		return nil, errors.New("room socket unavailable")
-	}
-	s.Conn = c
-	if _, err = fmt.Fprintln(input, c.LocalAddr().(*net.UDPAddr).Port); err != nil {
-		return nil, errors.New("room binding failed")
-	}
 	connected = true
-	// HY2 cancels its dial context as soon as the handshake succeeds.
-	// The returned connection now owns the worker until Close.
-	go func() { <-s.done; c.Close() }()
-	return s, nil
+	return s, port, nil
 }

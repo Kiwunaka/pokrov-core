@@ -17,6 +17,7 @@ POKROV Core includes and links third-party software.
 - Cronet is Chromium's network stack. Chromium uses a BSD-style license and
   bundled components retain their respective licenses; see [Chromium LICENSE](https://github.com/chromium/chromium/blob/main/LICENSE).
   The Go wrapper is [cronet-go, GPL-3.0-or-later](https://github.com/SagerNet/cronet-go/blob/c10c03c318db6d47bec8705c8290bad34bc32b64/LICENSE).
+- The optional [olcRTC helper](https://github.com/ghostlane-project/olcrtc) uses Apache-2.0. Private builds include its LICENSE and NOTICE.
 - The optional [Slipstream Rust client](https://github.com/Mygod/slipstream-rust/tree/c7b265c11dd13d6dfd601bc81d54d61ee9bdde23)
   is Apache-2.0; its license is retained at `third_party/slipstream/LICENSE` and
   distributed with the native client. Its native TLS/QUIC components include

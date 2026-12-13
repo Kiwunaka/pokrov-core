@@ -4,7 +4,7 @@ The [build manifest](../config/release.json) and [VERSION](../VERSION) own the s
 
 ## Build and verify
 
-For private paired-room builds pass `-RoomDirectory` with the signed-package build output of the Node room relay alongside the usual Slipstream input. Android embeds the helper for arm64. Windows places it beside the host-supplied native client. The `with_room` build advertises `pokrov_room_hy2_v1` only for these architectures.
+Private paired-room builds use the Node relay output alongside the Slipstream input. Pass `-RoomDirectory` for HY2 (`with_room`, `pokrov_room_hy2_v1`) and `-RtcDirectory` for VLESS over olcRTC (`with_olcrtc`, `pokrov_room_vless_v1`). Android embeds the helpers for arm64. Windows places them beside the native client. Keep the matching licenses and notices with the binaries.
 
 1. Use the [build commands](../README.md#build) for the affected platform. The Android script verifies the Go, NDK, gomobile and gobind pins. It checks cached Go tools and installs the configured versions when needed. `-Arm64Only` is for an explicit private build. The default AAR contains the ABIs listed in the README. Check the intended app release matrix before binding it.
 2. For Windows pass the `libcronet.dll` selected by `engine.cronet_windows_amd64` in the build manifest with `-CronetLibrary`. The Windows script verifies the dependency version, the DLL and the exported C ABI. Keep the sidecar with the built Core DLL.

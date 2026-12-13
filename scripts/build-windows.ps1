@@ -4,7 +4,8 @@ param(
   [string]$OutputDirectory,
   [string]$CronetLibrary,
   [string]$SlipstreamClient,
-  [string]$RoomDirectory
+  [string]$RoomDirectory,
+  [string]$RtcDirectory
 )
 
 $ErrorActionPreference = "Stop"
@@ -81,6 +82,12 @@ if ($RoomDirectory) {
   $RoomDirectory = (Resolve-Path -LiteralPath $RoomDirectory).Path
   if (!(Test-Path -LiteralPath "$RoomDirectory/pokrov-room.exe" -PathType Leaf)) { throw 'Room client missing.' }
   $tags += "with_room"
+}
+if ($RtcDirectory) {
+  if (!$SlipstreamClient) { throw 'RTC requires the installed native client directory.' }
+  $RtcDirectory = (Resolve-Path -LiteralPath $RtcDirectory).Path
+  if (!(Test-Path -LiteralPath "$RtcDirectory/pokrov-rtc.exe" -PathType Leaf)) { throw 'RTC client missing.' }
+  $tags += "with_olcrtc"
 }
 $tags = $tags -join ","
 
@@ -200,6 +207,13 @@ if ($RoomDirectory) {
   foreach ($name in 'pokrov-room.exe','OpenFlux-LICENSE.txt','SCTP-LICENSE.txt') {
     if ((Join-Path $RoomDirectory $name) -ne (Join-Path $OutputDirectory $name)) {
       Copy-Item -Force -LiteralPath (Join-Path $RoomDirectory $name) -Destination (Join-Path $OutputDirectory $name)
+    }
+  }
+}
+if ($RtcDirectory) {
+  foreach ($name in 'pokrov-rtc.exe','olcRTC-LICENSE.txt','olcRTC-NOTICE.txt') {
+    if ((Join-Path $RtcDirectory $name) -ne (Join-Path $OutputDirectory $name)) {
+      Copy-Item -Force -LiteralPath (Join-Path $RtcDirectory $name) -Destination (Join-Path $OutputDirectory $name)
     }
   }
 }

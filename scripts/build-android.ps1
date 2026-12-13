@@ -6,10 +6,16 @@ param(
   [string]$OutputDirectory,
   [switch]$Arm64Only,
   [string]$SlipstreamNativeDirectory,
-  [string]$RoomDirectory
+  [string]$RoomDirectory,
+  [string]$RtcDirectory
 )
 
 $ErrorActionPreference = "Stop"
+if ($RtcDirectory) {
+  if (!$SlipstreamNativeDirectory) { throw 'RTC requires the installed native client directory.' }
+  $RtcDirectory = (Resolve-Path -LiteralPath $RtcDirectory).Path
+  if (!(Test-Path -LiteralPath "$RtcDirectory/pokrov-rtc-android" -PathType Leaf)) { throw 'RTC client missing.' }
+}
 if ($RoomDirectory) {
   if (!$SlipstreamNativeDirectory) { throw 'Room support requires the installed native client directory.' }
   $RoomDirectory = (Resolve-Path -LiteralPath $RoomDirectory).Path
@@ -148,6 +154,7 @@ try {
   )
   if ($SlipstreamNativeDirectory) { $tags += "with_slipstream" }
   if ($RoomDirectory) { $tags += "with_room" }
+  if ($RtcDirectory) { $tags += "with_olcrtc" }
   $tags = $tags -join ","
 
   Push-Location $root
@@ -211,6 +218,14 @@ if ($SlipstreamNativeDirectory) {
     }
     [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,
       (Join-Path $root 'third_party/slipstream/LICENSE'), 'META-INF/licenses/slipstream/LICENSE') | Out-Null
+    if ($RtcDirectory) {
+      [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,
+        "$RtcDirectory/pokrov-rtc-android", 'jni/arm64-v8a/libpokrov_rtc.so') | Out-Null
+      foreach ($license in 'olcRTC-LICENSE.txt','olcRTC-NOTICE.txt') {
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,
+          "$RtcDirectory/$license", "assets/licenses/$license") | Out-Null
+      }
+    }
     if ($RoomDirectory) {
       [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,
         "$RoomDirectory/pokrov-room-android", 'jni/arm64-v8a/libpokrov_room.so') | Out-Null

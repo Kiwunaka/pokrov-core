@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"runtime"
 	"sort"
+
+	"github.com/sagernet/sing-box/protocol/pokrov/room"
 )
 
 // TransportCapabilities reports compiled client features, never reachability,
@@ -19,6 +21,9 @@ func TransportCapabilities() string {
 		features = append(features, "pokrov_warp_masque_h2_v1")
 	}
 	if pokrovTransportUTLS {
+		if room.RTCEnabled && pokrovTransportSlipstream {
+			features = append(features, "pokrov_room_vless_v1")
+		}
 		features = append(features, "singbox_utls_v1", "singbox_reality_v1")
 		if runtime.GOOS == "android" {
 			features = append(features, "vk_vless_v1")
