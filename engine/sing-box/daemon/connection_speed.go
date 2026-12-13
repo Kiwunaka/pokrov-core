@@ -79,7 +79,11 @@ func (s *StartedService) ConnectionSpeedTest(interrupted func() bool) (string, e
 	}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return leaf.DialContext(ctx, network, M.ParseSocksaddr(address))
+			conn, err := leaf.DialContext(ctx, network, M.ParseSocksaddr(address))
+			if err != nil {
+				return nil, err
+			}
+			return instance.TrafficManager().TrackSpeedTest(conn, leaf.Type()), nil
 		},
 		DisableCompression: true,
 	}

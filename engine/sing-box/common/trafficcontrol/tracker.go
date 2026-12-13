@@ -33,6 +33,16 @@ type Tracker interface {
 	Close() error
 }
 
+// TrackSpeedTest wraps the test's outbound socket. It bypasses inbound
+// tracking, so reads are downloads and writes are uploads. Only the local
+// tunnel chart includes these bytes, even if a test is interrupted.
+func (m *Manager) TrackSpeedTest(conn net.Conn, outboundType string) net.Conn {
+	if m == nil || !tunnelOutbound(outboundType) {
+		return conn
+	}
+	return bufio.NewInt64CounterConn(conn, []*atomic.Int64{&m.speedTestDown}, []*atomic.Int64{&m.speedTestUp})
+}
+
 func (m *Manager) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
 	upload := new(atomic.Int64)
 	download := new(atomic.Int64)

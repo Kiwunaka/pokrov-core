@@ -129,3 +129,37 @@ func TestTunnelTotalsSurviveCloseAndClear(t *testing.T) {
 	m.Clear()
 	check()
 }
+
+func TestSpeedTestCountsActualOutboundBytesOnlyInTunnelSession(t *testing.T) {
+	m := NewManager(proxyManager{})
+	defer m.Close()
+	client, peer := net.Pipe()
+	defer peer.Close()
+	client.SetDeadline(time.Now().Add(time.Second))
+	if m.TrackSpeedTest(client, "direct") != client {
+		t.Fatal("direct traffic must not enter the VPN chart")
+	}
+	conn := m.TrackSpeedTest(client, proxyOutbound{}.Type())
+	defer conn.Close()
+	go func() {
+		if _, err := io.ReadFull(peer, make([]byte, 3)); err == nil {
+			peer.Write([]byte("reply"))
+		}
+	}()
+	if _, err := conn.Write([]byte("req")); err != nil {
+		t.Fatal(err)
+	}
+	if up, down, _ := m.TunnelTotal(); up != 3 || down != 0 {
+		t.Fatalf("unfinished upload: %d / %d", up, down)
+	}
+	if _, err := io.ReadFull(conn, make([]byte, 5)); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if up, down, _ := m.TunnelTotal(); up != 3 || down != 5 {
+		t.Fatalf("session bytes after close: %d / %d", up, down)
+	}
+	if up, down := m.Total(); up != 0 || down != 0 {
+		t.Fatal("test affected ordinary application traffic totals")
+	}
+}

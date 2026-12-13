@@ -2,6 +2,7 @@ package trafficcontrol
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -45,6 +46,8 @@ type Manager struct {
 	closedDownloadTotal     int64
 	tunnelClosedUp          int64
 	tunnelClosedDown        int64
+	speedTestUp             atomic.Int64
+	speedTestDown           atomic.Int64
 	startedAt               int64
 	closedOutboundUsage     map[string][2]int64
 
@@ -131,12 +134,12 @@ func (m *Manager) Total() (uplinkTotal int64, downlinkTotal int64) {
 	return m.totals(false)
 }
 
-// TunnelTotal counts application bytes on the resolved proxy, before
-// encapsulation. A new manager has a new counter origin even if its first
+// TunnelTotal counts application and user-initiated test bytes on the resolved
+// proxy before encapsulation. A new manager has a new origin even if its first
 // sample is larger than the last sample of the previous instance.
 func (m *Manager) TunnelTotal() (up, down, startedAt int64) {
 	up, down = m.totals(true)
-	return up, down, m.startedAt
+	return up + m.speedTestUp.Load(), down + m.speedTestDown.Load(), m.startedAt
 }
 
 func tunnelOutbound(kind string) bool {
