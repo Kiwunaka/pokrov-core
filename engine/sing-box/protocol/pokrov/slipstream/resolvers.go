@@ -14,12 +14,18 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/protocol/pokrov/publicdns"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 )
 
 func (h *Outbound) resolverPool() []netip.AddrPort {
+	if len(h.resolvers) == 1 {
+		if candidates := publicdns.Candidates(h.resolvers[0]); len(candidates) > 0 {
+			return append(candidates, netip.MustParseAddrPort("77.88.8.88:53"), netip.MustParseAddrPort("77.88.8.2:53"))
+		}
+	}
 	pool := append([]netip.AddrPort(nil), h.resolvers...)
 	add := func(address netip.AddrPort) {
 		if len(pool) >= maxResolvers {
@@ -59,63 +65,113 @@ func (h *Outbound) resolverPool() []netip.AddrPort {
 	return pool
 }
 
+type resolverPath struct {
+	address     netip.AddrPort
+	conn        net.Conn
+	tcp         bool
+	unconfirmed bool
+	elapsed     time.Duration
+}
+
 func (h *Outbound) openResolvers(ctx context.Context) ([]io.ReadWriteCloser, error) {
-	type result struct {
-		connection io.ReadWriteCloser
-		elapsed    time.Duration
-	}
 	pool := h.resolverPool()
-	results := make(chan result, len(pool))
+	automatic := len(pool) > maxResolvers
+	probe, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan resolverPath, len(pool))
 	for _, address := range pool {
 		go func() {
-			started := time.Now()
-			if connection, err := h.openTCPResolver(ctx, address); err == nil {
-				results <- result{connection, time.Since(started)}
-				return
-			}
-			started = time.Now()
-			connection, err := h.dialer.DialContext(ctx, N.NetworkUDP, M.SocksaddrFromNetIP(address))
-			if err == nil {
-				stop := context.AfterFunc(ctx, func() { connection.Close() })
-				err = probeResolver(ctx, connection, h.domain)
-				stop()
-				if err != nil {
-					// Some ISP resolvers forward tunnel TXT packets but suppress
-					// the negative A reply. Let pinned QUIC validate that path.
-					var timeout net.Error
-					if !errors.As(err, &timeout) || !timeout.Timeout() {
-						connection.Close()
-						connection = nil
-					}
-				}
-			}
-			results <- result{connection, time.Since(started)}
+			start := time.Now()
+			path := h.openPath(probe, address, automatic && publicdns.PreferUDP(address))
+			path.address = address
+			path.elapsed = time.Since(start)
+			results <- path
 		}()
 	}
-	var ready []result
+	var ready []resolverPath
+	confirmed := 0
 	for range pool {
-		if reply := <-results; reply.connection != nil {
-			ready = append(ready, reply)
+		path := <-results
+		if path.conn == nil {
+			continue
 		}
-	}
-	if ctx.Err() != nil {
-		for _, reply := range ready {
-			reply.connection.Close()
+		ready = append(ready, path)
+		if !path.unconfirmed {
+			confirmed++
+			if confirmed == maxResolvers {
+				cancel()
+			}
 		}
-		return nil, ctx.Err()
-	}
-	if len(ready) == 0 {
-		return nil, errors.New("no DNS resolver answered the tunnel query")
 	}
 	sort.SliceStable(ready, func(i, j int) bool { return ready[i].elapsed < ready[j].elapsed })
-	connections := make([]io.ReadWriteCloser, len(ready))
-	for index, reply := range ready {
-		connections[index] = reply.connection
+	// Only selected sockets start workers. Timeouts stay usable for pinned
+	// QUIC if every public path suppressed the negative A response.
+	connections := make([]io.ReadWriteCloser, 0, min(len(ready), maxResolvers))
+	for _, path := range ready {
+		if len(connections) == maxResolvers || (automatic && confirmed > 0 && path.unconfirmed) {
+			path.conn.Close()
+			continue
+		}
+		if path.tcp {
+			connections = append(connections, newTCPDNSPool(h.ctx, h.dialer, M.SocksaddrFromNetIP(path.address), path.conn))
+		} else {
+			connections = append(connections, path.conn)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		for _, c := range connections {
+			c.Close()
+		}
+		return nil, err
+	}
+	if len(connections) == 0 {
+		return nil, errors.New("no DNS resolver answered the tunnel query")
 	}
 	return connections, nil
 }
 
-func (h *Outbound) openTCPResolver(ctx context.Context, address netip.AddrPort) (io.ReadWriteCloser, error) {
+// Try both DNS transports without opening a second session on a healthy
+// address. The second MSK-IX and NSDI addresses prefer a datagram path.
+func (h *Outbound) openPath(ctx context.Context, address netip.AddrPort, udpFirst bool) resolverPath {
+	if !udpFirst {
+		if tcp, err := h.openTCPResolver(ctx, address); err == nil {
+			return resolverPath{conn: tcp, tcp: true}
+		}
+	}
+	if ctx.Err() != nil {
+		return resolverPath{}
+	}
+	udp, err := h.dialer.DialContext(ctx, N.NetworkUDP, M.SocksaddrFromNetIP(address))
+	if err == nil {
+		stop := context.AfterFunc(ctx, func() { udp.Close() })
+		err = probeResolver(ctx, udp, h.domain)
+		if !stop() {
+			udp.Close()
+			return resolverPath{}
+		}
+		if err == nil {
+			return resolverPath{conn: udp}
+		}
+	}
+	if udpFirst && ctx.Err() == nil {
+		if tcp, tcpErr := h.openTCPResolver(ctx, address); tcpErr == nil {
+			if udp != nil {
+				udp.Close()
+			}
+			return resolverPath{conn: tcp, tcp: true}
+		}
+	}
+	if udp != nil {
+		var timeout net.Error
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			return resolverPath{conn: udp, unconfirmed: true}
+		}
+		udp.Close()
+	}
+	return resolverPath{}
+}
+
+func (h *Outbound) openTCPResolver(ctx context.Context, address netip.AddrPort) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	destination := M.SocksaddrFromNetIP(address)
@@ -137,7 +193,7 @@ func (h *Outbound) openTCPResolver(ctx context.Context, address netip.AddrPort) 
 		}
 		return nil, err
 	}
-	return newTCPDNSPool(h.ctx, h.dialer, destination, connection), nil
+	return connection, nil
 }
 
 func probeResolver(ctx context.Context, connection net.Conn, domain string) error {

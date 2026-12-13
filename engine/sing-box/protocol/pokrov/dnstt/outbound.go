@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/pokrov/publicdns"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -33,13 +35,12 @@ func RegisterOutbound(registry *outbound.Registry) {
 type Outbound struct {
 	outbound.Adapter
 	*tunnelConfig
-	ctx      context.Context
-	cancel   context.CancelFunc
-	dialer   N.Dialer
-	resolver M.Socksaddr
-	timeout  time.Duration
-	gate     chan struct{}
-	session  *tunnelSession // owned under gate, including setup
+	ctx     context.Context
+	cancel  context.CancelFunc
+	dialer  N.Dialer
+	timeout time.Duration
+	gate    chan struct{}
+	session *tunnelSession // owned under gate, including setup
 }
 
 func NewOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options option.DnsttOptions) (adapter.Outbound, error) {
@@ -62,8 +63,7 @@ func NewOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag
 		Adapter:      outbound.NewAdapter(C.TypeDNSTT, tag, []string{N.NetworkTCP}, nil),
 		tunnelConfig: config,
 		ctx:          ctx, cancel: cancel, dialer: transportDialer,
-		resolver: M.SocksaddrFromNetIP(config.resolver),
-		timeout:  timeout, gate: make(chan struct{}, 1),
+		timeout: timeout, gate: make(chan struct{}, 1),
 	}
 	h.gate <- struct{}{}
 	context.AfterFunc(ctx, func() { h.Close() })
@@ -179,11 +179,70 @@ func (s *tunnelSession) Close() {
 }
 
 func (h *Outbound) connect(ctx context.Context) (*tunnelSession, error) {
-	udp, err := h.dialer.DialContext(ctx, N.NetworkUDP, h.resolver)
+	pool := publicdns.Candidates(h.resolver)
+	if len(pool) == 0 {
+		return h.connectVia(ctx, M.SocksaddrFromNetIP(h.resolver))
+	}
+	return h.firstSession(ctx, pool)
+}
+
+// Only a successful Noise handshake qualifies. Let slow primary paths finish
+// even when the second addresses are needed. Close unused sessions before returning.
+func (h *Outbound) firstSession(ctx context.Context, pool []netip.AddrPort) (*tunnelSession, error) {
+	type result struct {
+		session *tunnelSession
+		err     error
+	}
+	probe, cancel := context.WithCancel(ctx)
+	defer cancel()
+	replies := make(chan result, len(pool))
+	for i, addr := range pool {
+		go func() {
+			if i >= 3 {
+				select {
+				case <-probe.Done():
+					replies <- result{err: probe.Err()}
+					return
+				case <-time.After(1500 * time.Millisecond):
+				}
+			}
+			session, err := h.connectVia(probe, M.SocksaddrFromNetIP(addr))
+			replies <- result{session, err}
+		}()
+	}
+	var winner *tunnelSession
+	var lastErr error
+	for range pool {
+		r := <-replies
+		if r.err != nil {
+			lastErr = r.err
+			continue
+		}
+		if winner == nil {
+			winner = r.session
+			cancel()
+		} else {
+			r.session.Close()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		if winner != nil {
+			winner.Close()
+		}
+		return nil, err
+	}
+	if winner == nil {
+		return nil, lastErr
+	}
+	return winner, nil
+}
+
+func (h *Outbound) connectVia(ctx context.Context, resolver M.Socksaddr) (*tunnelSession, error) {
+	udp, err := h.dialer.DialContext(ctx, N.NetworkUDP, resolver)
 	if err != nil {
 		return nil, err
 	}
-	packet := newDNSPacketConn(bufio.NewUnbindPacketConn(udp), h.resolver.UDPAddr(), h.server.Addr)
+	packet := newDNSPacketConn(bufio.NewUnbindPacketConn(udp), resolver.UDPAddr(), h.server.Addr)
 	conn, err := kcp.NewConn2(packet.addr, nil, 0, 0, packet)
 	if err != nil {
 		packet.Close()

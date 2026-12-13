@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -155,6 +156,40 @@ func TestDNSTTProtectedWireEchoAndClose(t *testing.T) {
 	}
 	if _, err := h.DialContext(context.Background(), "tcp", M.Socksaddr{}); err == nil {
 		t.Fatal("closed outbound created a new tunnel")
+	}
+}
+
+func TestFirstSessionClosesUnresponsiveResolver(t *testing.T) {
+	resolver, key := startDNSTTEcho(t)
+	blackhole, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blackhole.Close()
+	network := &protectedTestNetwork{}
+	h := newTestOutbound(t, resolver, key, network)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	session, err := h.firstSession(ctx, []netip.AddrPort{netip.MustParseAddrPort(blackhole.LocalAddr().String()), netip.MustParseAddrPort(resolver)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if session.closed() || session.packet.addr.String() != resolver {
+		t.Fatal("the selected authenticated resolver was not retained")
+	}
+	stream, err := session.mux.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	stream.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := stream.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 2)
+	if _, err := io.ReadFull(stream, reply); err != nil || string(reply) != "ok" {
+		t.Fatalf("selected tunnel did not echo after the race: %v", err)
 	}
 }
 

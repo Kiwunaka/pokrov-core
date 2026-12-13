@@ -103,9 +103,21 @@ func TestResolverPoolUsesCurrentPhysicalDNS(t *testing.T) {
 		tunnelConfig: &tunnelConfig{resolvers: []netip.AddrPort{netip.MustParseAddrPort("77.88.8.8:53")}},
 	}
 	pool := h.resolverPool()
-	if len(pool) != 4 || pool[1].String() != "77.88.8.1:53" || pool[2].String() != "77.88.8.88:53" || pool[3].String() != "77.88.8.2:53" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "android" {
+		want := map[string]bool{"77.88.8.8:53": true, "77.88.8.1:53": true, "77.88.8.88:53": true, "77.88.8.2:53": true, "62.76.76.62:53": true, "62.76.62.76:53": true, "195.208.4.1:53": true, "195.208.5.1:53": true}
+		for _, addr := range pool {
+			if !want[addr.String()] {
+				t.Fatalf("unexpected or repeated public resolver: %s", addr)
+			}
+			delete(want, addr.String())
+		}
+		if len(want) != 0 {
+			t.Fatal("public resolvers missing", want)
+		}
+	} else if len(pool) != 4 || pool[1].String() != "77.88.8.1:53" || pool[2].String() != "77.88.8.88:53" || pool[3].String() != "77.88.8.2:53" {
 		t.Fatal("resolver pool did not include the published basic and safe Yandex paths")
 	}
+
 	h.resolvers = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:53")}
 	pool = h.resolverPool()
 	if len(pool) != 3 || pool[1].String() != "77.88.8.8:53" || pool[2].String() != "192.0.2.53:53" {
@@ -114,6 +126,45 @@ func TestResolverPoolUsesCurrentPhysicalDNS(t *testing.T) {
 	network.dnsServers = []string{"192.0.2.54"}
 	if pool = h.resolverPool(); len(pool) != 2 || pool[1].String() != "192.0.2.54:53" {
 		t.Fatal("resolver pool retained the previous network's DNS")
+	}
+}
+
+func TestAutoDNSFallsBackToTCPAndClosesUnusedPaths(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	dialer := &tcpProbeDialer{handle: func(c net.Conn) {
+		wire := &dns.Conn{Conn: c}
+		for range 2 {
+			question, err := wire.ReadMsg()
+			if err != nil {
+				return
+			}
+			if wire.WriteMsg(new(dns.Msg).SetReply(question)) != nil {
+				return
+			}
+		}
+		io.Copy(io.Discard, c)
+	}}
+	h := &Outbound{ctx: ctx, dialer: dialer, tunnelConfig: &tunnelConfig{domain: "t.example.test", resolvers: []netip.AddrPort{netip.MustParseAddrPort("77.88.8.8:53")}}}
+	// This adapter serves DNS over TCP only, even on a UDP-first path.
+	path := h.openPath(ctx, netip.MustParseAddrPort("62.76.62.76:53"), true)
+	if !path.tcp || path.conn == nil || dialer.udp.Load() != 1 {
+		t.Fatal("missing TCP fallback")
+	}
+	path.conn.Close()
+	paths, err := h.openResolvers(ctx)
+	for _, p := range paths {
+		p.Close()
+	}
+	if err != nil || len(paths) != maxResolvers {
+		t.Fatalf("selected %d active paths: %v", len(paths), err)
+	}
+	done := make(chan struct{})
+	go func() { dialer.wait.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("DNS selection leaked a probe socket")
 	}
 }
 

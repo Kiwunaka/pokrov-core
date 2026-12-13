@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/sagernet/sing-box/protocol/pokrov/publicdns"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -27,24 +28,24 @@ const (
 	tcpDNSProviderWorkers = 16
 )
 
-// Each worker owns a reusable connection. Mobile clients can send a short
+// Each worker owns a reusable connection. Known public services accept a short
 // batch on that connection when other questions are already queued.
 type tcpDNSPool struct {
-	ctx           context.Context
-	cancel        context.CancelFunc
-	dialer        N.Dialer
-	destination   M.Socksaddr
-	jobs          chan tcpDNSRequest
-	replies       chan []byte
-	done          chan struct{}
-	inflight      atomic.Int32
-	mobileBatches bool
-	mu            sync.Mutex
-	workers       int
-	maxWorkers    int
-	closed        bool
-	connections   map[net.Conn]struct{}
-	wait          sync.WaitGroup
+	ctx         context.Context
+	cancel      context.CancelFunc
+	dialer      N.Dialer
+	destination M.Socksaddr
+	jobs        chan tcpDNSRequest
+	replies     chan []byte
+	done        chan struct{}
+	inflight    atomic.Int32
+	batching    bool
+	mu          sync.Mutex
+	workers     int
+	maxWorkers  int
+	closed      bool
+	connections map[net.Conn]struct{}
+	wait        sync.WaitGroup
 }
 
 func newTCPDNSPool(ctx context.Context, dialer N.Dialer, destination M.Socksaddr, seed net.Conn) *tcpDNSPool {
@@ -52,19 +53,19 @@ func newTCPDNSPool(ctx context.Context, dialer N.Dialer, destination M.Socksaddr
 	// ISP resolvers can close the entire pool when too many connections open.
 	// The larger budget is verified on the supported public Yandex resolvers.
 	maxWorkers := tcpDNSProviderWorkers
-	mobileBatches := false
+	batching := (runtime.GOOS == "android" || runtime.GOOS == "windows") && publicdns.IsMSKOrNSDI(destination.AddrPort())
 	if destination.Port == 53 && (destination.Addr == netip.MustParseAddr("77.88.8.8") || destination.Addr == netip.MustParseAddr("77.88.8.1") || destination.Addr == netip.MustParseAddr("77.88.8.88") || destination.Addr == netip.MustParseAddr("77.88.8.2")) {
 		maxWorkers = tcpDNSMaxWorkers
 		// The mobile client shares its socket budget across all resolver pools.
 		if runtime.GOOS == "android" {
 			maxWorkers = tcpDNSAndroidWorkers
-			mobileBatches = true
+			batching = true
 		}
 	}
 	p := &tcpDNSPool{ctx: ctx, cancel: cancel, dialer: dialer, destination: destination,
 		jobs: make(chan tcpDNSRequest, 2*maxWorkers), replies: make(chan []byte, maxWorkers), maxWorkers: maxWorkers,
 		done: make(chan struct{}), connections: map[net.Conn]struct{}{seed: {}}}
-	p.mobileBatches = mobileBatches
+	p.batching = batching
 	p.startWorker(seed)
 	for range tcpDNSInitialWorkers - 1 {
 		p.startWorker(nil)
@@ -185,7 +186,7 @@ func (p *tcpDNSPool) work(connection net.Conn) {
 	defer func() { p.release(connection) }()
 	var batch [tcpDNSBatchLimit]tcpDNSRequest
 	limit := 1
-	if p.mobileBatches {
+	if p.batching {
 		limit = len(batch)
 	}
 	verified := 0
