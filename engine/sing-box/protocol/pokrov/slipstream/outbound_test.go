@@ -168,6 +168,39 @@ func TestAutoDNSFallsBackToTCPAndClosesUnusedPaths(t *testing.T) {
 	}
 }
 
+func TestAutoDNSDoesNotWaitForSilentResolvers(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "android" {
+		t.Skip("automatic public pool is only enabled on Windows and Android")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	var started atomic.Int32
+	dialer := &tcpProbeDialer{handle: func(c net.Conn) {
+		wire := &dns.Conn{Conn: c}
+		if started.Add(1) <= 2 {
+			for range 2 {
+				question, err := wire.ReadMsg()
+				if err != nil {
+					return
+				}
+				if wire.WriteMsg(new(dns.Msg).SetReply(question)) != nil {
+					return
+				}
+			}
+		}
+		io.Copy(io.Discard, c)
+	}}
+	h := &Outbound{ctx: ctx, dialer: dialer, tunnelConfig: &tunnelConfig{domain: "t.example.test", resolvers: []netip.AddrPort{netip.MustParseAddrPort("77.88.8.8:53")}}}
+	paths, err := h.openResolvers(ctx)
+	for _, p := range paths {
+		p.Close()
+	}
+	dialer.wait.Wait()
+	if err != nil || len(paths) != 2 {
+		t.Fatalf("two working paths were blocked by silent peers: paths=%d, err=%v", len(paths), err)
+	}
+}
+
 type probeTestDialer struct {
 	N.Dialer
 	connection net.Conn

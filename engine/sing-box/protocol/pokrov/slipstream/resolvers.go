@@ -98,6 +98,12 @@ func (h *Outbound) openResolvers(ctx context.Context) ([]io.ReadWriteCloser, err
 		ready = append(ready, path)
 		if !path.unconfirmed {
 			confirmed++
+			// Keep the remaining connection budget for the pinned QUIC handshake.
+			// A silent provider otherwise costs both TCP and UDP probe timeouts.
+			if automatic && confirmed == 1 {
+				grace := time.AfterFunc(500*time.Millisecond, cancel)
+				defer grace.Stop()
+			}
 			if confirmed == maxResolvers {
 				cancel()
 			}
