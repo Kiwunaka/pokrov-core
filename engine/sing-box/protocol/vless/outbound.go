@@ -136,6 +136,11 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	}
 }
 
+func (h *Outbound) UsesRoomRelay() bool {
+	_, paired := h.dialer.(*room.RTC)
+	return paired
+}
+
 func (h *Outbound) MultiplexEnabled() bool {
 	return h.multiplexDialer != nil
 }
