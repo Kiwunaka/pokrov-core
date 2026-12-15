@@ -338,13 +338,20 @@ func (device *Device) RoutineReadFromTUN() {
 
 		// read packets
 		count, readErr = device.tun.device.Read(bufs, sizes, offset)
+		// NewDevice starts reading before the first configuration arrives.
+		// A blocked read may have reserved space for the previous padding.
+		padding = device.paddings.transport.Load()
+		start := MessageTransportHeaderSize + int(padding)
 		for i := 0; i < count; i++ {
-			if sizes[i] < 1 {
+			if sizes[i] < 1 || start+sizes[i] > len(bufs[i]) {
 				continue
 			}
 
 			elem := elems[i]
-			elem.packet = bufs[i][offset : offset+sizes[i]]
+			elem.packet = bufs[i][start : start+sizes[i]]
+			if start != offset {
+				copy(elem.packet, bufs[i][offset:offset+sizes[i]])
+			}
 			elem.padding = padding
 
 			// lookup peer

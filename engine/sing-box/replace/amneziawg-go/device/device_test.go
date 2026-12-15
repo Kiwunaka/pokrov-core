@@ -163,6 +163,20 @@ func (pair *testPair) Send(
 	}
 }
 
+// Reproduce a cold start with the first TUN read already in flight.
+type firstReadTUN struct {
+	tun.Device
+	waiting chan struct{}
+}
+
+func (d *firstReadTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	select {
+	case d.waiting <- struct{}{}:
+	default:
+	}
+	return d.Device.Read(bufs, sizes, offset)
+}
+
 // genTestPair creates a testPair.
 func genTestPair(
 	tb testing.TB,
@@ -187,7 +201,14 @@ func genTestPair(
 		if _, ok := tb.(*testing.B); ok && !testing.Verbose() {
 			level = LogLevelError
 		}
-		p.dev = NewDevice(p.tun.TUN(), binds[i], NewLogger(level, fmt.Sprintf("dev%d: ", i)))
+		var input tun.Device = p.tun.TUN()
+		if len(extraCfg) != 0 {
+			input = &firstReadTUN{input, make(chan struct{}, 1)}
+		}
+		p.dev = NewDevice(input, binds[i], NewLogger(level, fmt.Sprintf("dev%d: ", i)))
+		if probe, ok := input.(*firstReadTUN); ok {
+			<-probe.waiting
+		}
 		if err := p.dev.IpcSet(cfg[i]); err != nil {
 			tb.Errorf("failed to configure device %d: %v", i, err)
 			p.dev.Close()
