@@ -42,6 +42,11 @@
       }
     },
     "cronet_distribution": "caller_supplied_sha256_pinned_binary",
+    "cronet_linux_amd64": {
+      "module_version": "v0.0.0-20260912104006-c10c03c318db",
+      "size": 11915768,
+      "sha256": "23109c55b08829bb1a68682a61a64852b1bbf243753b153cbd8f6e4ea2c05294"
+    },
     "cronet_windows_amd64": {
       "module_version": "v0.0.0-20260912104006-c10c03c318db",
       "source_url": "https://raw.githubusercontent.com/SagerNet/cronet-go/c10c03c318db6d47bec8705c8290bad34bc32b64/lib/windows_amd64/libcronet.dll",
