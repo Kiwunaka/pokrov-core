@@ -1,6 +1,7 @@
 param(
   [Parameter(Mandatory)][string]$OutputDirectory,
-  [string]$GoExecutable = "go"
+  [string]$GoExecutable = "go",
+  [string]$SlipstreamSourceDirectory
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,6 +10,22 @@ $release = Get-Content -Raw -LiteralPath (Join-Path $root "config/release.json")
 $pin = $release.engine.cronet_linux_amd64
 $go = (Get-Command $GoExecutable -CommandType Application).Source
 $dest = [IO.Path]::GetFullPath($OutputDirectory)
+if ($SlipstreamSourceDirectory) {
+  $source = (Resolve-Path -LiteralPath $SlipstreamSourceDirectory).Path
+  & (Join-Path $PSScriptRoot "prepare-slipstream-source.ps1") -SourceDirectory $source
+  $target = "x86_64-unknown-linux-gnu"
+  $cargoTarget = Join-Path $source "target"
+  Push-Location $source
+  try {
+    & cargo build --locked --release --target $target --target-dir $cargoTarget -p slipstream-client --bin slipstream-client --features openssl-vendored,picoquic-minimal-build
+    if ($LASTEXITCODE) { throw "Linux Slipstream client build failed." }
+  } finally {
+    Pop-Location
+  }
+  $client = Join-Path $cargoTarget "$target/release/slipstream-client"
+} elseif (Test-Path -LiteralPath (Join-Path $dest "slipstream-client")) {
+  throw "Use a clean output directory or rebuild the Slipstream client from source."
+}
 $prior = $env:GOOS, $env:GOARCH, $env:CGO_ENABLED, $env:GOTOOLCHAIN
 Push-Location $root
 try {
@@ -32,6 +49,10 @@ try {
   if ($LASTEXITCODE) { throw "Node probe build failed." }
   Copy-Item -LiteralPath $library -Destination (Join-Path $dest "libcronet.so")
   Copy-Item -LiteralPath (Join-Path $module.Dir "LICENSE") -Destination (Join-Path $dest "LICENSE.cronet")
+  if ($SlipstreamSourceDirectory) {
+    Copy-Item -LiteralPath $client -Destination (Join-Path $dest "slipstream-client")
+    Copy-Item -LiteralPath (Join-Path $source "LICENSE") -Destination (Join-Path $dest "LICENSE.slipstream")
+  }
 } finally {
   $env:GOOS, $env:GOARCH, $env:CGO_ENABLED, $env:GOTOOLCHAIN = $prior
   Pop-Location

@@ -37,6 +37,8 @@ totals still cover all outbounds.
 
 Build the Linux x64 admission bundle with [build-node-probe.ps1](../scripts/build-node-probe.ps1) and `-OutputDirectory`. Keep the verified `libcronet.so` and its license alongside the executable for Naive H2.
 
+For Slipstream, pass `-SlipstreamSourceDirectory` with a dedicated checkout of the pinned revision and its submodules on a Linux x64 build host with Rust, CMake and the native build dependencies. The script applies the same local I/O patches as the app and builds the companion with Cargo. Keep `slipstream-client` and `LICENSE.slipstream` beside the probe in the private operation directory. Portal enables this client with `--slipstream` only for that route. Core uses the same directory for the temporary certificate and removes it when the session closes.
+
 The [node admission command](../cmd/pokrov-node-probe/main.go) runs one isolated candidate from standard input with the client build tags. It exits after closing the instance and returns `owned_204_and_64k` only when both requests succeed. Portal supplies a single authorized route per protocol and checks the exit revision again before publication.
 
 An isolated candidate probe has its own Core instance, captured network binding, deadline and cancellation. It does not install host routes, listen for traffic or update the persistent cache. It requests the owned HTTPS egress marker followed by the required body over the protected outbound. A second owned target may be tried within the same deadline. A successful TCP connection or TLS handshake alone does not establish usable egress.
