@@ -43,6 +43,8 @@ The [node admission command](../cmd/pokrov-node-probe/main.go) runs one isolated
 
 An isolated candidate probe has its own Core instance, captured network binding, deadline and cancellation. It does not install host routes, listen for traffic or update the persistent cache. It requests the owned HTTPS egress marker followed by the required body over the protected outbound. A second owned target may be tried within the same deadline. A successful TCP connection or TLS handshake alone does not establish usable egress.
 
+After HTTPS succeeds, a TCP-only outbound reports `udp_status=limited`. When the verified payload advertises UDP checks, Core sends independent random challenges through the same protected outbound to the two fixed POKROV responders. A matching reply confirms `verified`. Two unanswered sends within the probe window give `limited`. Inconclusive checks, cancellation or insufficient time leave this field absent. UDP evidence never turns successful HTTPS into a connection failure.
+
 Runtime endpoint probes and selector-group probes capture the current instance and selected proxy leaf. Direct, block, DNS and unsupported or cyclic groups cannot provide egress proof. A result from a different generation or selected leaf is discarded. The URL-test cache is diagnostic data and cannot complete an egress probe.
 
 The YouTube outbound observes byte counts and timeouts on media connections. On a failed route it closes YouTube control and media sockets together so the player can request fresh media URLs through the reserve. Connections to other services keep their route. The client supplies the exits permitted by the country selection.

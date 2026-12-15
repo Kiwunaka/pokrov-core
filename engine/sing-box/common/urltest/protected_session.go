@@ -112,9 +112,10 @@ type HTTP64KObservation struct {
 }
 
 type HTTP64KDiagnostic struct {
-	Failure     string
-	Observation *HTTP64KObservation
-	ProbeError  *ProbeFailure
+	UDPProbeEnabled bool
+	Failure         string
+	Observation     *HTTP64KObservation
+	ProbeError      *ProbeFailure
 }
 
 // ProbeOwnedTargets retains the candidate probe's primary/reserve policy inside
@@ -338,6 +339,9 @@ func ProbeGET64K(ctx context.Context, conn net.Conn, reader *bufio.Reader, endpo
 			recordFailure("body_read_error")
 		}
 		return "probe_failed", err
+	}
+	if diagnostic != nil {
+		diagnostic.UDPProbeEnabled = response.Header.Get("X-Pokrov-UDP-Probe") == "v1"
 	}
 	return "", nil
 }

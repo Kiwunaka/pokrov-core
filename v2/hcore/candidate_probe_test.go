@@ -269,7 +269,7 @@ func TestCandidateProbeGET64KReadsFullBody(t *testing.T) {
 			done <- fmt.Errorf("unexpected payload request")
 			return
 		}
-		if _, err = fmt.Fprintf(server, "HTTP/1.1 200 OK\r\nX-Pokrov-Egress-Probe: %s\r\nContent-Length: %d\r\n\r\n", candidateProbeMarker, candidatePayloadBytes); err == nil {
+		if _, err = fmt.Fprintf(server, "HTTP/1.1 200 OK\r\nX-Pokrov-Egress-Probe: %s\r\nX-Pokrov-UDP-Probe: v1\r\nContent-Length: %d\r\n\r\n", candidateProbeMarker, candidatePayloadBytes); err == nil {
 			_, err = server.Write(make([]byte, candidatePayloadBytes))
 		}
 		done <- err
@@ -277,6 +277,9 @@ func TestCandidateProbeGET64KReadsFullBody(t *testing.T) {
 	var detail urltest.HTTP64KDiagnostic
 	if kind := candidateGET64K(context.Background(), client, bufio.NewReader(client), candidatePayloadURL, &detail); kind != "" {
 		t.Fatal(kind)
+	}
+	if !detail.UDPProbeEnabled {
+		t.Fatal("missing responder availability marker")
 	}
 	if detail.Failure != "" || detail.Observation != nil {
 		t.Fatal("full body retained a failure observation")

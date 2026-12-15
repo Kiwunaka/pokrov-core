@@ -48,6 +48,7 @@ type CandidateProbeResult struct {
 	HTTP64KFailure        string                      `json:"http_64k_failure,omitempty"`
 	HTTP64KObservation    *urltest.HTTP64KObservation `json:"http_64k_observation,omitempty"`
 	DurationMS            int64                       `json:"duration_ms"`
+	UDPStatus             string                      `json:"udp_status,omitempty"`
 	Stage                 string                      `json:"stage,omitempty"`
 	StageStartedMS        int64                       `json:"stage_started_ms"`
 	ParseDurationMS       int64                       `json:"parse_duration_ms"`
@@ -251,6 +252,9 @@ func probeCandidate(baseContext context.Context, config, id string, timeout time
 	result.HTTP64KFailure = http64kDiagnostic.Failure
 	result.HTTP64KObservation = http64kDiagnostic.Observation
 	result.Success = result.FailureKind == ""
+	if result.Success {
+		result.UDPStatus = candidateUDPStatus(ctx, selected.Network(), http64kDiagnostic.UDPProbeEnabled, selected.DialContext)
+	}
 	return
 }
 
