@@ -35,6 +35,8 @@ helper traffic. Closing connections or clearing history preserves the totals.
 An unavailable source is distinct from an idle connection. The existing diagnostic
 totals still cover all outbounds.
 
+The [node admission command](../cmd/pokrov-node-probe/main.go) runs one isolated candidate from standard input with the client build tags. It exits after closing the instance and returns `owned_204_and_64k` only when both requests succeed. Portal supplies a single authorized route per protocol and checks the exit revision again before publication.
+
 An isolated candidate probe has its own Core instance, captured network binding, deadline and cancellation. It does not install host routes, listen for traffic or update the persistent cache. It requests the owned HTTPS egress marker followed by the required body over the protected outbound. A second owned target may be tried within the same deadline. A successful TCP connection or TLS handshake alone does not establish usable egress.
 
 Runtime endpoint probes and selector-group probes capture the current instance and selected proxy leaf. Direct, block, DNS and unsupported or cyclic groups cannot provide egress proof. A result from a different generation or selected leaf is discarded. The URL-test cache is diagnostic data and cannot complete an egress probe.
