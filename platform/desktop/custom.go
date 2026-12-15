@@ -591,6 +591,9 @@ func pokrovCoreStartInterruptibleV1(configPath *C.char, disableMemoryLimit bool,
 		DisableMemoryLimit:     bool(disableMemoryLimit),
 	}, func() bool { return C.pokrov_core_is_interrupted_v1(callback, owner) != 0 })
 	if err != nil {
+		if err.Error() == "CORE-005" {
+			return C.CString("CORE-005")
+		}
 		return C.CString("core_start_failed")
 	}
 	return C.CString("")

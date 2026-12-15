@@ -3,6 +3,8 @@ package config
 import (
 	"testing"
 
+	"github.com/Kiwunaka/POKROV-core/internal/observability"
+
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/auth"
@@ -52,5 +54,7 @@ func TestTypedProxyInboundRequiresPassword(t *testing.T) {
 	users[0].Password = ""
 	if err := ValidateProxyInbounds(options); err == nil {
 		t.Fatal("empty proxy password accepted")
+	} else if code := observability.ClassifyStartError(err); code != "CORE-005" {
+		t.Fatalf("invalid inbound reported as %s", code)
 	}
 }

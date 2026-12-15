@@ -31,11 +31,11 @@ func ValidateProxyInbounds(options *option.Options) error {
 			continue
 		}
 		if len(users) == 0 {
-			return fmt.Errorf("proxy inbound %d (%s) requires username and password", index, inbound.Type)
+			return fmt.Errorf("invalid config: proxy inbound %d (%s) requires username and password", index, inbound.Type)
 		}
 		for _, user := range users {
 			if user.Username == "" || user.Password == "" {
-				return fmt.Errorf("proxy inbound %d (%s) requires username and password", index, inbound.Type)
+				return fmt.Errorf("invalid config: proxy inbound %d (%s) requires username and password", index, inbound.Type)
 			}
 		}
 	}
