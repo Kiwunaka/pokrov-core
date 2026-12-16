@@ -91,18 +91,23 @@ libraries; release builds are made locally with the scripts above.
 
 ## Layout
 
-| Area | Owning code |
-| --- | --- |
-| Android bindings and runtime normalization | `platform/mobile/` |
-| Desktop C ABI and caller-owned strings | `platform/desktop/`; `config/abi-contract.json` |
-| Private Linux daemon and fixed probe | `platform/linux/`, `platform/probecli/`; [Linux contract](platform/linux/README.md) |
-| Profile parsing, DNS, inbound validation and WARP configuration | `v2/config/` |
-| Lifecycle, selection, network reset and candidate probes | `v2/hcore/` |
-| Embedded routing, DNS, transports and CommandServer | `engine/sing-box/`; its `go.mod` is a separate module |
-| Local transport dependency patches | `engine/sing-box/replace/`; replacements must agree in both module graphs |
-| Closed runtime event fields | `internal/observability/`; `config/core-event-abi.json` |
+Use the client build tags in [the test script](scripts/test.ps1) when running the affected Go package.
 
-- `ray2sing/` — profile-to-sing-box conversion.
+| Area | Owning code | Focused check |
+| --- | --- | --- |
+| Android bindings and runtime normalization | `platform/mobile/` | `platform/mobile/runtime_config_test.go` |
+| Desktop C ABI and caller-owned strings | `platform/desktop/`, `config/abi-contract.json` | `scripts/verify-abi-contract.ps1` |
+| Private Linux daemon and fixed probe | `platform/linux/`, `platform/probecli/` | [Linux contract](platform/linux/README.md), `platform/probecli/main_test.go` |
+| Profile parsing, DNS and inbound validation | `v2/config/parser.go`, `v2/config/dns.go`, `v2/config/proxy_inbound.go` | `v2/config/legacy_dns_test.go`, `v2/config/proxy_inbound_test.go` |
+| WARP configuration | `v2/config/warp.go` | `v2/config/warp_test.go` |
+| Runtime lifecycle, start, restart and stop | `v2/hcore/start.go`, `v2/hcore/restart.go`, `v2/hcore/stop.go` | `v2/hcore/lifecycle_test.go` |
+| Selection and network reset | `v2/hcore/commands.go`, `v2/hcore/network.go` | `v2/hcore/selector_test.go` |
+| Candidate probes | `v2/hcore/candidate_probe.go` | `v2/hcore/candidate_probe_test.go` |
+| Embedded routing, DNS, transports and CommandServer | `engine/sing-box/` | Run the affected package inside that Go module |
+| Local transport patches | `engine/sing-box/replace/` | Verify matching replacements in both module graphs |
+| Closed runtime event fields | `internal/observability/`, `config/core-event-abi.json` | `internal/observability/emitter_test.go` |
+| Profile to sing-box conversion | `ray2sing/ray2sing/` | `ray2sing/ray2sing/convert_test.go` |
+
 - `config/awg2-capability.json`, `config/awg31-capability.json`, and
   `config/hy2-capability.json` — AWG/Hysteria2 capability schemas read by the
   portal.
