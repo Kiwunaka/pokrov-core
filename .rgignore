@@ -1,0 +1,2 @@
+# Local builds, benchmark copies and caches. Keep untracked work visible to Git.
+/build/
