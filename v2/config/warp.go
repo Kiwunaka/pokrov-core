@@ -80,18 +80,6 @@ func getRandomWarpIP() string {
 	return "engage.cloudflareclient.com"
 }
 
-func generateWarp(license string, host string, port uint16, noise *pokrov.NoiseOptions) (*T.Endpoint, error) {
-	_, _, wgConfig, err := GenerateWarpInfo(license, "", "")
-	if err != nil {
-		return nil, err
-	}
-	if wgConfig == nil {
-		return nil, fmt.Errorf("invalid warp config")
-	}
-
-	return GenerateWarpSingbox(*wgConfig, host, port, noise)
-}
-
 func GenerateWarpSingbox(wgConfig WarpWireguardConfig, host string, port uint16, noise *pokrov.NoiseOptions) (*T.Endpoint, error) {
 	if host == "" {
 		host = "auto4"

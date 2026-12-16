@@ -21,10 +21,6 @@ var (
 	tunnelServiceRunning = false
 )
 
-func isSupportedOS() bool {
-	return runtime.GOOS == "windows" || runtime.GOOS == "linux"
-}
-
 func ActivateTunnelService(opt *TunnelStartRequest) error {
 	tunnelServiceRunning = true
 	return startTunnelRequestWithFailover(opt, true)

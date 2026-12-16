@@ -1219,18 +1219,6 @@ func isBlockedIP(ip string) bool {
 	return false
 }
 
-func removeDuplicateStr(strSlice []string) []string {
-	allKeys := make(map[string]bool)
-	list := []string{}
-	for _, item := range strSlice {
-		if _, value := allKeys[item]; !value {
-			allKeys[item] = true
-			list = append(list, item)
-		}
-	}
-	return list
-}
-
 func generateRandomString(length int) string {
 	// Determine the number of bytes needed
 	bytesNeeded := (length*6 + 7) / 8

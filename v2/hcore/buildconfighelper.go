@@ -9,7 +9,6 @@ import (
 	"github.com/Kiwunaka/POKROV-core/v2/db"
 	hcommon "github.com/Kiwunaka/POKROV-core/v2/hcommon"
 	hutils "github.com/Kiwunaka/POKROV-core/v2/hutils"
-	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/libbox"
 	"github.com/sagernet/sing-box/option"
 )
@@ -163,27 +162,4 @@ func GenerateConfig(ctx context.Context, in *GenerateConfigRequest) (*GenerateCo
 	return &GenerateConfigResponse{
 		ConfigContent: string(config),
 	}, nil
-}
-
-func removeTunnelIfNeeded(options *option.Options) (tuninb *option.TunInboundOptions) {
-	if hutils.TunAllowed() {
-		return nil
-	}
-
-	// Create a new slice to hold the remaining inbounds
-	newInbounds := make([]option.Inbound, 0, len(options.Inbounds))
-
-	for _, inb := range options.Inbounds {
-		if inb.Type == C.TypeTun {
-			if d, ok := inb.Options.(option.TunInboundOptions); ok {
-				tuninb = &d
-			}
-
-		} else {
-			newInbounds = append(newInbounds, inb)
-		}
-	}
-
-	options.Inbounds = newInbounds
-	return tuninb
 }
