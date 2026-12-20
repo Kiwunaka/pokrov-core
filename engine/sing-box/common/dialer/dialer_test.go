@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -143,5 +144,81 @@ func TestNewWithOptionsProtectsOnlyRequestedPlatformSocket(t *testing.T) {
 				t.Fatalf("unexpected platform protect requests: got %d, want %d", networkManager.protectRequests, testCase.expectedProtectRequests)
 			}
 		})
+	}
+}
+
+type fallbackOnlyManager struct{ socketFamilyNetworkManager }
+
+func (m *fallbackOnlyManager) NetworkInterfaces() []adapter.NetworkInterface {
+	return []adapter.NetworkInterface{
+		{Interface: *m.monitor.DefaultInterface(), Type: C.InterfaceTypeCellular},
+		{Interface: control.Interface{Index: 2, Name: "secondary"}, Type: C.InterfaceTypeEthernet},
+	}
+}
+
+func TestNoWaitForMissingPreferredInterface(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	d := DefaultDialer{networkManager: &fallbackOnlyManager{}}
+	conn, primary, err := d.dialParallelInterface(ctx, net.Dialer{}, "tcp4", listener.Addr().String(), C.NetworkStrategyFallback, []C.InterfaceType{C.InterfaceTypeWIFI}, nil, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if primary {
+		t.Fatal("missing Wi-Fi was reported as available")
+	}
+}
+
+type delayedInterfaceDialer struct {
+	ParallelInterfaceDialer
+	started, release chan struct{}
+}
+
+type dualStackRouter struct{ adapter.DNSRouter }
+
+func (dualStackRouter) Lookup(context.Context, string, adapter.DNSQueryOptions) ([]netip.Addr, error) {
+	return []netip.Addr{netip.IPv6Loopback(), netip.MustParseAddr("127.0.0.1")}, nil
+}
+
+func (d delayedInterfaceDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	return d.DialParallelInterface(ctx, network, destination, nil, nil, nil, 0)
+}
+
+func (d delayedInterfaceDialer) DialParallelInterface(_ context.Context, _ string, _ M.Socksaddr, _ *C.NetworkStrategy, _, _ []C.InterfaceType, _ time.Duration) (net.Conn, error) {
+	d.started <- struct{}{}
+	<-d.release
+	return nil, errors.New("late result")
+}
+
+func TestDualStackCancellationDoesNotWaitForDial(t *testing.T) {
+	d := delayedInterfaceDialer{started: make(chan struct{}, 2), release: make(chan struct{})}
+	defer close(d.release)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		resolver := NewResolveDialer(service.ContextWith[adapter.DNSRouter](ctx, dualStackRouter{}), d, true, "", adapter.DNSQueryOptions{}, time.Minute)
+		_, err := resolver.DialContext(ctx, "tcp", M.Socksaddr{Fqdn: "endpoint.test", Port: 443})
+		result <- err
+	}()
+	select {
+	case <-d.started:
+	case <-time.After(time.Second):
+		t.Fatal("first address never started")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancel waited for the pending dial")
 	}
 }

@@ -26,6 +26,9 @@ func DialSerialNetwork(ctx context.Context, dialer N.Dialer, network string, des
 	var errors []error
 	if parallelDialer, isParallel := dialer.(ParallelInterfaceDialer); isParallel {
 		for _, address := range destinationAddresses {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			conn, err := parallelDialer.DialParallelInterface(ctx, network, M.SocksaddrFrom(address, destination.Port), strategy, interfaceType, fallbackInterfaceType, fallbackDelay)
 			if err == nil {
 				return conn, nil
@@ -34,6 +37,9 @@ func DialSerialNetwork(ctx context.Context, dialer N.Dialer, network string, des
 		}
 	} else {
 		for _, address := range destinationAddresses {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			conn, err := dialer.DialContext(ctx, network, M.SocksaddrFrom(address, destination.Port))
 			if err == nil {
 				return conn, nil
@@ -105,6 +111,8 @@ func DialParallelNetwork(ctx context.Context, dialer ParallelInterfaceDialer, ne
 	defer fallbackTimer.Stop()
 	for {
 		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		case <-fallbackTimer.C:
 			fallbackCtx, fallbackCancel := context.WithCancel(ctx)
 			defer fallbackCancel()

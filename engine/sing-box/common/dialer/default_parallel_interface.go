@@ -80,6 +80,9 @@ func (d *DefaultDialer) dialParallelInterface(ctx context.Context, dialer net.Di
 		fallbackChan  <-chan time.Time
 	)
 	if len(fallbackInterfaces) > 0 {
+		if len(primaryInterfaces) == 0 {
+			fallbackDelay = 0
+		}
 		fallbackTimer = time.NewTimer(fallbackDelay)
 		defer fallbackTimer.Stop()
 		fallbackChan = fallbackTimer.C
@@ -87,6 +90,8 @@ func (d *DefaultDialer) dialParallelInterface(ctx context.Context, dialer net.Di
 	var errors []error
 	for {
 		select {
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
 		case <-fallbackChan:
 			fallbackCtx, fallbackCancel := context.WithCancel(ctx)
 			defer fallbackCancel()
@@ -178,13 +183,15 @@ func (d *DefaultDialer) dialParallelInterfaceFastFallback(ctx context.Context, d
 		go startRacer(fallbackCtx, false, iif)
 	}
 	var errors []error
-	for res := range results {
-		if res.error == nil {
-			return res.Conn, res.primary, nil
-		}
-		errors = append(errors, res.error)
-		if len(errors) == len(primaryInterfaces)+len(fallbackInterfaces) {
-			return nil, false, E.Errors(errors...)
+	for len(errors) < len(primaryInterfaces)+len(fallbackInterfaces) {
+		select {
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		case res := <-results:
+			if res.error == nil {
+				return res.Conn, res.primary, nil
+			}
+			errors = append(errors, res.error)
 		}
 	}
 	return nil, false, E.Errors(errors...)

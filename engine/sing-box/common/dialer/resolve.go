@@ -139,6 +139,13 @@ func (d *resolveDialer) Upstream() any {
 	return d.dialer
 }
 
+func (d *resolveParallelNetworkDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if !d.parallel {
+		return d.resolveDialer.DialContext(ctx, network, destination)
+	}
+	return d.DialParallelInterface(ctx, network, destination, nil, nil, nil, 0)
+}
+
 func (d *resolveParallelNetworkDialer) DialParallelInterface(ctx context.Context, network string, destination M.Socksaddr, strategy *C.NetworkStrategy, interfaceType []C.InterfaceType, fallbackInterfaceType []C.InterfaceType, fallbackDelay time.Duration) (net.Conn, error) {
 	err := d.initialize()
 	if err != nil {
