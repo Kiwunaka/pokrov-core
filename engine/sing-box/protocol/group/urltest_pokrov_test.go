@@ -1,6 +1,7 @@
 package group
 
 import (
+	"context"
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -59,6 +60,7 @@ func TestURLTestPreferredDirectSurvivesFasterBridgeAndRecovers(t *testing.T) {
 	history.StoreURLTestHistory(bridge.Tag(), &adapter.URLTestHistory{Delay: 100})
 	group := &URLTestGroup{
 		outbounds: []adapter.Outbound{bridge, direct, directAlt}, history: history, tolerance: 50,
+		interruptGroup: interrupt.NewGroup(),
 	}
 	group.selection.Store(urlTestSelection{tcp: bridge})
 	if selected, live := group.Select("tcp"); !live || selected.Tag() != bridge.Tag() {
@@ -76,9 +78,20 @@ func TestURLTestPreferredDirectSurvivesFasterBridgeAndRecovers(t *testing.T) {
 	assertSelected(direct.Tag())
 	// The slightly faster direct sibling stays within the existing hysteresis.
 	assertSelected(direct.Tag())
-	history.DeleteURLTestHistory(direct.Tag())
-	history.DeleteURLTestHistory(directAlt.Tag())
-	assertSelected(bridge.Tag())
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	group.dialFailed(canceled, direct.Tag())
+	assertPublished := func(tag string) {
+		t.Helper()
+		if got := group.selection.Load().tcp.Tag(); got != tag {
+			t.Fatalf("published selection: got %s, want %s", got, tag)
+		}
+	}
+	assertPublished(direct.Tag())
+	group.dialFailed(context.Background(), direct.Tag())
+	assertPublished(directAlt.Tag())
+	group.dialFailed(context.Background(), directAlt.Tag())
+	assertPublished(bridge.Tag())
 	history.StoreURLTestHistory(direct.Tag(), &adapter.URLTestHistory{Delay: 300})
 	assertSelected(direct.Tag())
 }

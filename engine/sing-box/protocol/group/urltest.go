@@ -171,12 +171,13 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 	if outbound == nil {
 		return nil, E.New("missing supported outbound")
 	}
+	tag := RealTag(s.outbound, outbound)
 	conn, err := outbound.DialContext(ctx, network, destination)
 	if err == nil {
 		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	s.group.history.DeleteURLTestHistory(outbound.Tag())
+	s.group.dialFailed(ctx, tag)
 	return nil, err
 }
 
@@ -189,13 +190,23 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 	if outbound == nil {
 		return nil, E.New("missing supported outbound")
 	}
+	tag := RealTag(s.outbound, outbound)
 	conn, err := outbound.ListenPacket(ctx, destination)
 	if err == nil {
 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	s.group.history.DeleteURLTestHistory(outbound.Tag())
+	s.group.dialFailed(ctx, tag)
 	return nil, err
+}
+
+func (g *URLTestGroup) dialFailed(ctx context.Context, tag string) {
+	if ctx.Err() != nil {
+		return
+	}
+	g.history.DeleteURLTestHistory(tag)
+	// Move new flows to an already verified alternative before the next probe.
+	g.performUpdateCheck()
 }
 
 func (s *URLTest) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
