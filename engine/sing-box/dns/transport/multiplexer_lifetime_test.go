@@ -142,3 +142,65 @@ func TestMultiplexerClosesLateSingleUseDialWithoutWriting(t *testing.T) {
 		t.Fatalf("late connection was not closed: %v", err)
 	}
 }
+
+func TestMultiplexerCancelsBlockedSharedWrite(t *testing.T) {
+	client, peer := net.Pipe()
+	defer peer.Close()
+	started := make(chan struct{})
+	var writes atomic.Int32
+	m := newQueryMultiplexer(queryMultiplexerOptions{
+		dial: func(context.Context) (net.Conn, error) { return client, nil },
+		write: func(conn net.Conn, _ *mDNS.Msg, _ uint16) error {
+			if writes.Add(1) != 1 {
+				return errors.New("overlapping write")
+			}
+			close(started)
+			_, err := conn.Write([]byte{1})
+			return err
+		},
+		readNext: func(conn net.Conn) (*mDNS.Msg, error) {
+			_, err := conn.Read(make([]byte, 1))
+			return nil, err
+		},
+	})
+	defer m.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.Exchange(ctx, new(mDNS.Msg))
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("shared write did not start")
+	}
+	waiting, stop := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer stop()
+	queued := make(chan error, 1)
+	go func() {
+		_, err := m.Exchange(waiting, new(mDNS.Msg))
+		queued <- err
+	}()
+	select {
+	case err := <-queued:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queued exchange returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued exchange did not respect its own deadline")
+	}
+	if writes.Load() != 1 {
+		t.Fatal("queued exchange wrote to the busy socket")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled exchange returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled exchange still blocked in Write")
+	}
+}

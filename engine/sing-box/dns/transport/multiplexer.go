@@ -57,6 +57,7 @@ type queryMultiplexer struct {
 type multiplexConn struct {
 	net.Conn
 	readEpoch atomic.Uint64
+	writing   chan struct{}
 }
 
 type queryMultiplexerReadError struct {
@@ -345,19 +346,49 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 		if created {
 			go m.recvLoop(conn)
 		}
+		// Deadlines apply to the whole socket. Wait before registering so
+		// an unsent query cannot expire and invalidate another writer's connection.
+		select {
+		case conn.writing <- struct{}{}:
+		case <-ctx.Done():
+			m.connection.Release(conn, true)
+			callback(nil, ctx.Err())
+			return
+		case <-connCtx.Done():
+			callback(nil, context.Cause(connCtx))
+			return
+		}
 		queryId, err := m.register(ctx, connCtx, conn, message, callback, retryReadError && m.options.retryReadError && !created)
 		if err != nil {
+			<-conn.writing
 			m.connection.Release(conn, true)
 			callback(nil, err)
 			return
 		}
+		interrupted := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			if err := conn.SetWriteDeadline(time.Now()); err != nil {
+				conn.Close()
+			}
+			close(interrupted)
+		})
 		writeErr := m.options.write(conn, message, queryId)
+		if !stop() {
+			<-interrupted
+			conn.SetWriteDeadline(time.Time{})
+		}
 		if writeErr == nil {
+			<-conn.writing
 			return
 		}
 		pending := m.take(queryId)
 		m.connection.Invalidate(conn, writeErr)
+		<-conn.writing
 		if pending == nil {
+			return
+		}
+		if ctx.Err() != nil {
+			callback(nil, ctx.Err())
 			return
 		}
 		if !created && firstAttempt {
@@ -373,12 +404,18 @@ func (m *queryMultiplexer) dialConn(ctx context.Context) (*multiplexConn, error)
 	if err != nil {
 		return nil, err
 	}
-	return &multiplexConn{Conn: conn}, nil
+	return &multiplexConn{Conn: conn, writing: make(chan struct{}, 1)}, nil
 }
 
 func (m *queryMultiplexer) register(ctx context.Context, connCtx context.Context, conn *multiplexConn, message *mDNS.Msg, callback func(response *mDNS.Msg, err error), retryReadError bool) (uint16, error) {
 	m.queryAccess.Lock()
 	defer m.queryAccess.Unlock()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := context.Cause(connCtx); err != nil {
+		return 0, err
+	}
 	start := m.queryId
 	for {
 		m.queryId++
