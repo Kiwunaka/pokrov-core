@@ -510,7 +510,8 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 			})), link, interval, force)
 		default:
 			history := b.history.LoadURLTestHistory(tag)
-			if !force && history != nil && time.Since(history.Time) < interval {
+			// A dial failure between ticks must not suppress the next recovery probe.
+			if !force && history != nil && history.Delay != 65535 && time.Since(history.Time) < interval {
 				continue
 			}
 			b.checked[tag] = true

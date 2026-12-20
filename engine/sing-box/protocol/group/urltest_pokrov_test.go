@@ -3,11 +3,15 @@ package group
 import (
 	"context"
 	"io"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/log"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 type selectionTestOutbound struct {
@@ -19,6 +23,30 @@ type selectionTestOutbound struct {
 func (o selectionTestOutbound) Type() string      { return o.kind }
 func (o selectionTestOutbound) Tag() string       { return o.tag }
 func (o selectionTestOutbound) Network() []string { return []string{"tcp"} }
+
+type probeTestOutbound struct {
+	selectionTestOutbound
+	attempts chan string
+}
+
+func (o probeTestOutbound) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	o.attempts <- o.tag
+	return nil, io.EOF
+}
+
+func TestURLTestNextTickRechecksFailedRoute(t *testing.T) {
+	attempts := make(chan string, 2)
+	failed := probeTestOutbound{selectionTestOutbound{tag: "failed"}, attempts}
+	healthy := probeTestOutbound{selectionTestOutbound{tag: "healthy"}, attempts}
+	history := urltest.NewHistoryStorage()
+	history.StoreURLTestHistory(healthy.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: 10})
+	history.DeleteURLTestHistory(failed.Tag())
+	URLTestOutbounds(context.Background(), nil, history, log.NewNOPFactory().Logger(),
+		[]adapter.Outbound{failed, healthy}, "http://example.test/", time.Minute, false)
+	if len(attempts) != 1 || <-attempts != failed.Tag() {
+		t.Fatal("expected only the failed route to be probed")
+	}
+}
 
 func TestURLTestDialRetriesOnlyVerifiedVPN(t *testing.T) {
 	first := selectionTestOutbound{tag: "first", kind: "vless"}
