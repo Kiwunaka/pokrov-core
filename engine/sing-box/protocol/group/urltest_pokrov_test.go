@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/log"
@@ -18,11 +19,13 @@ type selectionTestOutbound struct {
 	adapter.Outbound
 	tag  string
 	kind string
+	hop  string
 }
 
-func (o selectionTestOutbound) Type() string      { return o.kind }
-func (o selectionTestOutbound) Tag() string       { return o.tag }
-func (o selectionTestOutbound) Network() []string { return []string{"tcp"} }
+func (o selectionTestOutbound) Dependencies() []string { return []string{o.hop} }
+func (o selectionTestOutbound) Type() string           { return o.kind }
+func (o selectionTestOutbound) Tag() string            { return o.tag }
+func (o selectionTestOutbound) Network() []string      { return []string{"tcp"} }
 
 type probeTestOutbound struct {
 	selectionTestOutbound
@@ -49,19 +52,23 @@ func TestURLTestNextTickRechecksFailedRoute(t *testing.T) {
 }
 
 func TestURLTestDialRetriesOnlyVerifiedVPN(t *testing.T) {
-	first := selectionTestOutbound{tag: "first", kind: "vless"}
-	second := selectionTestOutbound{tag: "second", kind: "vless"}
-	third := selectionTestOutbound{tag: "third", kind: "vless"}
+	first := selectionTestOutbound{tag: "first", kind: "vless", hop: "a"}
+	second := selectionTestOutbound{tag: "second", kind: "vless", hop: "a"}
+	third := selectionTestOutbound{tag: "third", kind: "vless", hop: "b"}
 	history := urltest.NewHistoryStorage()
 	group := &URLTestGroup{
 		outbounds: []adapter.Outbound{first, second, third}, history: history,
 		interruptGroup: interrupt.NewGroup(),
 	}
+	firstErr := io.EOF
 	check := func(ctx context.Context, want string) {
 		t.Helper()
 		var calls string
 		_, err := dialWithReserve(ctx, group, first, "tcp", func(target adapter.Outbound) (string, error) {
 			calls += target.Tag()
+			if target.Tag() == first.Tag() {
+				return "", firstErr
+			}
 			return "", io.EOF
 		})
 		if calls != want || err != io.EOF {
@@ -79,6 +86,9 @@ func TestURLTestDialRetriesOnlyVerifiedVPN(t *testing.T) {
 	group.selection.Store(urlTestSelection{tcp: first})
 	history.StoreURLTestHistory(third.Tag(), &adapter.URLTestHistory{Delay: 100})
 	check(context.Background(), "firstsecond")
+	history.StoreURLTestHistory(second.Tag(), &adapter.URLTestHistory{Delay: 10})
+	firstErr = &dialer.DetourError{Tag: "a", Err: io.EOF}
+	check(context.Background(), "firstthird")
 }
 
 func TestURLTestFailureDoesNotReplaceHealthyOutbound(t *testing.T) {
@@ -144,7 +154,7 @@ func TestURLTestPreferredDirectSurvivesFasterBridgeAndRecovers(t *testing.T) {
 	assertSelected(direct.Tag())
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	group.dialFailed(canceled, direct.Tag())
+	group.dialFailed(canceled, direct.Tag(), io.EOF)
 	assertPublished := func(tag string) {
 		t.Helper()
 		if got := group.selection.Load().tcp.Tag(); got != tag {
@@ -152,9 +162,9 @@ func TestURLTestPreferredDirectSurvivesFasterBridgeAndRecovers(t *testing.T) {
 		}
 	}
 	assertPublished(direct.Tag())
-	group.dialFailed(context.Background(), direct.Tag())
+	group.dialFailed(context.Background(), direct.Tag(), io.EOF)
 	assertPublished(directAlt.Tag())
-	group.dialFailed(context.Background(), directAlt.Tag())
+	group.dialFailed(context.Background(), directAlt.Tag(), io.EOF)
 	assertPublished(bridge.Tag())
 	history.StoreURLTestHistory(direct.Tag(), &adapter.URLTestHistory{Delay: 300})
 	assertSelected(direct.Tag())

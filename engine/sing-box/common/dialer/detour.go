@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -77,12 +78,28 @@ func (d *DetourDialer) init() {
 	d.dialer = dialer
 }
 
+// DetourError identifies failure to open the first VLESS hop, before the
+// caller starts its handshake with the exit.
+type DetourError struct {
+	Err error
+	Tag string
+}
+
+func (e *DetourError) Error() string { return e.Err.Error() }
+func (e *DetourError) Unwrap() error { return e.Err }
+
 func (d *DetourDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	dialer, err := d.Dialer()
 	if err != nil {
 		return nil, err
 	}
-	return dialer.DialContext(ctx, network, destination)
+	conn, err := dialer.DialContext(ctx, network, destination)
+	if err != nil && d.detour != "" && ctx.Err() == nil {
+		if hop, ok := dialer.(adapter.Outbound); ok && hop.Type() == C.TypeVLESS {
+			err = &DetourError{err, d.detour}
+		}
+	}
+	return conn, err
 }
 
 func (d *DetourDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {

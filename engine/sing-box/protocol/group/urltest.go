@@ -2,6 +2,7 @@ package group
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net"
 	"sync"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
@@ -207,7 +209,7 @@ func dialWithReserve[T any](ctx context.Context, g *URLTestGroup, first adapter.
 	if err == nil || ctx.Err() != nil {
 		return conn, err
 	}
-	g.dialFailed(ctx, tag)
+	g.dialFailed(ctx, tag, err)
 	if first.Type() != C.TypeVLESS {
 		return conn, err
 	}
@@ -217,16 +219,24 @@ func dialWithReserve[T any](ctx context.Context, g *URLTestGroup, first adapter.
 	}
 	conn, err = dial(reserve)
 	if err != nil {
-		g.dialFailed(ctx, reserve.Tag())
+		g.dialFailed(ctx, reserve.Tag(), err)
 	}
 	return conn, err
 }
 
-func (g *URLTestGroup) dialFailed(ctx context.Context, tag string) {
+func (g *URLTestGroup) dialFailed(ctx context.Context, tag string, err error) {
 	if ctx.Err() != nil {
 		return
 	}
 	g.history.DeleteURLTestHistory(tag)
+	var hop *dialer.DetourError
+	if errors.As(err, &hop) {
+		for _, member := range g.outbounds {
+			if member.Tag() != tag && member.Type() == C.TypeVLESS && common.Contains(member.Dependencies(), hop.Tag) {
+				g.history.DeleteURLTestHistory(member.Tag())
+			}
+		}
+	}
 	// Move new flows to an already verified alternative before the next probe.
 	g.performUpdateCheck()
 }
