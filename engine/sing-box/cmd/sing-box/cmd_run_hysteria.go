@@ -76,6 +76,13 @@ func writeHysteriaRuntimeProof(instance *box.Box) error {
 		return err
 	}
 	defer os.Remove(file.Name())
+	if path == "/run/pokrov-exit-hy2/hysteria2.json.runtime" {
+		// The agent can read acknowledgements but cannot replace them.
+		if err = file.Chmod(0640); err != nil {
+			file.Close()
+			return err
+		}
+	}
 	if _, err = file.Write(proof); err == nil {
 		err = file.Sync()
 	}
