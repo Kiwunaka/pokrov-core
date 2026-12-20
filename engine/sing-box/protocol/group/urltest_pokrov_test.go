@@ -2,6 +2,7 @@ package group
 
 import (
 	"context"
+	"io"
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -11,11 +12,46 @@ import (
 
 type selectionTestOutbound struct {
 	adapter.Outbound
-	tag string
+	tag  string
+	kind string
 }
 
+func (o selectionTestOutbound) Type() string      { return o.kind }
 func (o selectionTestOutbound) Tag() string       { return o.tag }
 func (o selectionTestOutbound) Network() []string { return []string{"tcp"} }
+
+func TestURLTestDialRetriesOnlyVerifiedVPN(t *testing.T) {
+	first := selectionTestOutbound{tag: "first", kind: "vless"}
+	second := selectionTestOutbound{tag: "second", kind: "vless"}
+	third := selectionTestOutbound{tag: "third", kind: "vless"}
+	history := urltest.NewHistoryStorage()
+	group := &URLTestGroup{
+		outbounds: []adapter.Outbound{first, second, third}, history: history,
+		interruptGroup: interrupt.NewGroup(),
+	}
+	check := func(ctx context.Context, want string) {
+		t.Helper()
+		var calls string
+		_, err := dialWithReserve(ctx, group, first, "tcp", func(target adapter.Outbound) (string, error) {
+			calls += target.Tag()
+			return "", io.EOF
+		})
+		if calls != want || err != io.EOF {
+			t.Fatalf("dial attempts %q, want %q, error %v", calls, want, err)
+		}
+	}
+	check(context.Background(), "first")
+	history.StoreURLTestHistory(second.Tag(), &adapter.URLTestHistory{Delay: 10})
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	check(cancelled, "first")
+	group.outbounds[1] = selectionTestOutbound{tag: "second", kind: "direct"}
+	check(context.Background(), "first")
+	group.outbounds[1] = second
+	group.selection.Store(urlTestSelection{tcp: first})
+	history.StoreURLTestHistory(third.Tag(), &adapter.URLTestHistory{Delay: 100})
+	check(context.Background(), "firstsecond")
+}
 
 func TestURLTestFailureDoesNotReplaceHealthyOutbound(t *testing.T) {
 	healthy := selectionTestOutbound{tag: "healthy-path"}

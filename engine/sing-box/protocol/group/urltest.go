@@ -171,13 +171,13 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 	if outbound == nil {
 		return nil, E.New("missing supported outbound")
 	}
-	tag := RealTag(s.outbound, outbound)
-	conn, err := outbound.DialContext(ctx, network, destination)
+	conn, err := dialWithReserve(ctx, s.group, outbound, N.NetworkName(network), func(target adapter.Outbound) (net.Conn, error) {
+		return target.DialContext(ctx, network, destination)
+	})
 	if err == nil {
 		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	s.group.dialFailed(ctx, tag)
 	return nil, err
 }
 
@@ -190,14 +190,36 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 	if outbound == nil {
 		return nil, E.New("missing supported outbound")
 	}
-	tag := RealTag(s.outbound, outbound)
-	conn, err := outbound.ListenPacket(ctx, destination)
+	conn, err := dialWithReserve(ctx, s.group, outbound, N.NetworkUDP, func(target adapter.Outbound) (net.PacketConn, error) {
+		return target.ListenPacket(ctx, destination)
+	})
 	if err == nil {
 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	s.group.dialFailed(ctx, tag)
 	return nil, err
+}
+
+// Retry only connection setup, before the caller can send any payload.
+func dialWithReserve[T any](ctx context.Context, g *URLTestGroup, first adapter.Outbound, network string, dial func(adapter.Outbound) (T, error)) (T, error) {
+	tag := RealTag(g.outbound, first)
+	conn, err := dial(first)
+	if err == nil || ctx.Err() != nil {
+		return conn, err
+	}
+	g.dialFailed(ctx, tag)
+	if first.Type() != C.TypeVLESS {
+		return conn, err
+	}
+	reserve, verified := g.Select(network)
+	if !verified || reserve.Type() != C.TypeVLESS || reserve.Tag() == tag || ctx.Err() != nil {
+		return conn, err
+	}
+	conn, err = dial(reserve)
+	if err != nil {
+		g.dialFailed(ctx, reserve.Tag())
+	}
+	return conn, err
 }
 
 func (g *URLTestGroup) dialFailed(ctx context.Context, tag string) {
