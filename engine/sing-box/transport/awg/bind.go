@@ -17,6 +17,7 @@ import (
 var _ conn.Bind = (*bind_adapter)(nil)
 
 type bind_adapter struct {
+	detour bool
 	conn4  net.PacketConn
 	conn6  net.PacketConn
 	dialer N.Dialer
@@ -24,15 +25,12 @@ type bind_adapter struct {
 	mutex  sync.Mutex
 }
 
-func newBind(ctx context.Context, dial N.Dialer) conn.Bind {
-	return &bind_adapter{
-		dialer: dial,
-		ctx:    ctx,
-	}
-}
-
 func (b *bind_adapter) connect(addr netip.Addr, port uint16) (net.PacketConn, error) {
-	return b.dialer.ListenPacket(b.ctx, M.Socksaddr{Addr: addr, Port: port})
+	socket, err := b.dialer.ListenPacket(b.ctx, M.Socksaddr{Addr: addr, Port: port})
+	if err != nil || !b.detour {
+		return socket, err
+	}
+	return newDetourSocket(socket), nil
 }
 
 func (b *bind_adapter) receive(c net.PacketConn) conn.ReceiveFunc {
@@ -142,12 +140,14 @@ func (b *bind_adapter) SetMark(mark uint32) error {
 }
 
 func (b *bind_adapter) Send(bufs [][]byte, ep conn.Endpoint) error {
+	b.mutex.Lock()
 	var conn net.PacketConn
 	if ep.DstIP().Is6() {
 		conn = b.conn6
 	} else {
 		conn = b.conn4
 	}
+	b.mutex.Unlock()
 
 	if conn == nil {
 		return errors.ErrUnsupported

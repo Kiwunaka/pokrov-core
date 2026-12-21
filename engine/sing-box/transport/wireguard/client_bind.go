@@ -13,17 +13,22 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/service"
-	"github.com/sagernet/sing/service/pause"
 	"github.com/sagernet/wireguard-go/conn"
 )
 
 var _ conn.Bind = (*ClientBind)(nil)
 
+type queuedPacket struct {
+	data        []byte
+	destination netip.AddrPort
+}
+
 type ClientBind struct {
+	writes     chan queuedPacket
+	writerDone chan struct{}
+
 	ctx                 context.Context
 	logger              logger.Logger
-	pauseManager        pause.Manager
 	bindCtx             context.Context
 	bindDone            context.CancelFunc
 	dialer              N.Dialer
@@ -38,13 +43,14 @@ type ClientBind struct {
 }
 
 func NewClientBind(ctx context.Context, logger logger.Logger, dialer N.Dialer, isConnect bool, connectAddr netip.AddrPort, reserved [3]uint8) *ClientBind {
+	done := make(chan struct{})
+	close(done)
 	return &ClientBind{
 		ctx:                 ctx,
 		logger:              logger,
-		pauseManager:        service.FromContext[pause.Manager](ctx),
 		dialer:              dialer,
 		reservedForEndpoint: make(map[netip.AddrPort][3]uint8),
-		done:                make(chan struct{}),
+		done:                done,
 		isConnect:           isConnect,
 		connectAddr:         connectAddr,
 		reserved:            reserved,
@@ -52,15 +58,6 @@ func NewClientBind(ctx context.Context, logger logger.Logger, dialer N.Dialer, i
 }
 
 func (c *ClientBind) connect() (*wireConn, error) {
-	serverConn := c.conn
-	if serverConn != nil {
-		select {
-		case <-serverConn.done:
-			serverConn = nil
-		default:
-			return serverConn, nil
-		}
-	}
 	c.connAccess.Lock()
 	defer c.connAccess.Unlock()
 	select {
@@ -68,7 +65,7 @@ func (c *ClientBind) connect() (*wireConn, error) {
 		return nil, net.ErrClosed
 	default:
 	}
-	serverConn = c.conn
+	serverConn := c.conn
 	if serverConn != nil {
 		select {
 		case <-serverConn.done:
@@ -84,6 +81,7 @@ func (c *ClientBind) connect() (*wireConn, error) {
 		}
 		c.conn = &wireConn{
 			PacketConn: bufio.NewUnbindPacketConn(udpConn),
+			conn:       udpConn,
 			done:       make(chan struct{}),
 		}
 	} else {
@@ -106,8 +104,12 @@ func (c *ClientBind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint1
 	case <-c.done:
 		c.done = make(chan struct{})
 	default:
+		return nil, 0, conn.ErrBindAlreadyOpen
 	}
 	c.bindCtx, c.bindDone = context.WithCancel(c.ctx)
+	c.writes = make(chan queuedPacket, 128)
+	c.writerDone = make(chan struct{})
+	go c.writePackets()
 	return []conn.ReceiveFunc{c.receive}, 0, nil
 }
 
@@ -121,8 +123,11 @@ func (c *ClientBind) receive(packets [][]byte, sizes []int, eps []conn.Endpoint)
 		}
 		c.logger.Error(E.Cause(err, "connect to server"))
 		err = nil
-		c.pauseManager.WaitActive()
-		time.Sleep(time.Second)
+		select {
+		case <-c.done:
+			return 0, net.ErrClosed
+		case <-time.After(time.Second):
+		}
 		return
 	}
 	n, addr, err := udpConn.ReadFrom(packets[0])
@@ -156,8 +161,12 @@ func (c *ClientBind) Close() error {
 		c.bindDone()
 	}
 	c.connAccess.Lock()
-	defer c.connAccess.Unlock()
 	common.Close(common.PtrOrNil(c.conn))
+	c.conn = nil
+	c.connAccess.Unlock()
+	if c.writerDone != nil {
+		<-c.writerDone
+	}
 	return nil
 }
 
@@ -165,58 +174,57 @@ func (c *ClientBind) SetMark(mark uint32) error {
 	return nil
 }
 
-func (c *ClientBind) SendWithoutModify(bufs [][]byte, ep conn.Endpoint, offset int) error {
-	udpConn, err := c.connect()
-	if err != nil {
-		c.pauseManager.WaitActive()
-		time.Sleep(time.Second)
-		return err
-	}
-	destination := netip.AddrPort(ep.(remoteEndpoint))
-	for _, buf := range bufs {
-		if offset > 0 {
-			buf = buf[offset:]
-		}
-		if false && len(buf) > 3 { //do not modify to reserved
-			reserved, loaded := c.reservedForEndpoint[destination]
-			if !loaded {
-				reserved = c.reserved
+// The device holds its own locks during Send. A slow stream detour must
+// never block the device's shutdown or a new handshake on those locks.
+func (c *ClientBind) writePackets() {
+	defer close(c.writerDone)
+	for {
+		select {
+		case <-c.done:
+			return
+		case packet := <-c.writes:
+			socket, err := c.connect()
+			if err != nil {
+				continue
 			}
-			copy(buf[1:4], reserved[:])
-		}
-		_, err = udpConn.WriteToUDPAddrPort(buf, destination)
-		if err != nil {
-			udpConn.Close()
-			return err
+			if _, err = socket.WriteToUDPAddrPort(packet.data, packet.destination); err != nil {
+				socket.Close()
+			}
 		}
 	}
-	return nil
 }
+
+func (c *ClientBind) SendWithoutModify(bufs [][]byte, ep conn.Endpoint, offset int) error {
+	return c.enqueue(bufs, ep, offset, false)
+}
+
 func (c *ClientBind) Send(bufs [][]byte, ep conn.Endpoint, offset int) error {
-	udpConn, err := c.connect()
-	if err != nil {
-		c.pauseManager.WaitActive()
-		time.Sleep(time.Second)
-		return err
+	return c.enqueue(bufs, ep, offset, true)
+}
+
+func (c *ClientBind) enqueue(bufs [][]byte, ep conn.Endpoint, offset int, modify bool) error {
+	select {
+	case <-c.done:
+		return net.ErrClosed
+	default:
 	}
 	destination := netip.AddrPort(ep.(remoteEndpoint))
 	for _, buf := range bufs {
-		if offset > 0 {
-			buf = buf[offset:]
-		}
-		if len(buf) > 3 {
+		data := append([]byte(nil), buf[offset:]...)
+		if modify && len(data) > 3 {
 			c.reservedAccess.RLock()
-			reserved, loaded := c.reservedForEndpoint[destination]
+			reserved, ok := c.reservedForEndpoint[destination]
 			c.reservedAccess.RUnlock()
-			if !loaded {
+			if !ok {
 				reserved = c.reserved
 			}
-			copy(buf[1:4], reserved[:])
+			copy(data[1:4], reserved[:])
 		}
-		_, err = udpConn.WriteToUDPAddrPort(buf, destination)
-		if err != nil {
-			udpConn.Close()
-			return err
+		select {
+		case <-c.done:
+			return net.ErrClosed
+		case c.writes <- queuedPacket{data, destination}:
+		default: // Drop on congestion like UDP, without growing the queue.
 		}
 	}
 	return nil

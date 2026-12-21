@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"testing"
@@ -84,7 +85,7 @@ func TestFirstPacketUsesConfiguredTransportPadding(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		bind := newBind(ctx, dial).(*bind_adapter)
+		bind := &bind_adapter{ctx: ctx, dialer: dial}
 		deviceLogger, _ := newSafeDeviceLogger(log.NewNOPFactory().Logger())
 		devices[i] = device.NewDevice(observed, bind, deviceLogger)
 		t.Cleanup(devices[i].Close)
@@ -169,5 +170,37 @@ func TestFailedIPCConfigurationClosesWaitingTUNReader(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("failed IPC configuration left the TUN reader blocked")
+	}
+}
+
+type stalledDetour struct {
+	net.PacketConn
+	writing, closed chan struct{}
+}
+
+func (s *stalledDetour) WriteTo(p []byte, _ net.Addr) (int, error) {
+	close(s.writing)
+	<-s.closed
+	return 0, net.ErrClosed
+}
+func (s *stalledDetour) Close() error { close(s.closed); return nil }
+
+func TestDetourCloseInterruptsStalledWrite(t *testing.T) {
+	raw := &stalledDetour{writing: make(chan struct{}), closed: make(chan struct{})}
+	s := newDetourSocket(raw)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.WriteTo([]byte{1}, &net.UDPAddr{})
+		<-raw.writing
+		s.Close()
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked on detour write")
+	}
+	if _, err := s.WriteTo([]byte{2}, &net.UDPAddr{}); err != net.ErrClosed {
+		t.Fatal(err)
 	}
 }

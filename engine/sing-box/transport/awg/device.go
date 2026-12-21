@@ -18,6 +18,7 @@ import (
 )
 
 type DeviceOpts struct {
+	Detour           bool
 	UseIntegratedTun bool
 	Address          []netip.Prefix
 	AllowedIps       []netip.Prefix
@@ -56,7 +57,7 @@ func NewDevice(ctx context.Context, logger logger.ContextLogger, dial network.Di
 	deviceLogger, diagnostics := newSafeDeviceLogger(logger)
 	return &Device{
 		tun:         tun,
-		bind:        newBind(ctx, dial),
+		bind:        &bind_adapter{ctx: ctx, dialer: dial, detour: opts.Detour},
 		logger:      deviceLogger,
 		diagnostics: diagnostics,
 		ipcConfig:   ipcConfig,

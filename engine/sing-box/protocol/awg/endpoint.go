@@ -93,6 +93,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 
 	dev, err := awg.NewDevice(ctx, logger, dial, ipc, awg.DeviceOpts{
 		UseIntegratedTun: options.UseIntegratedTun,
+		Detour:           options.Detour != "",
 		Address:          options.Address,
 		AllowedIps:       allowedIps.Prefixes(),
 		ExcludedIps:      excludedIps.Prefixes(),
