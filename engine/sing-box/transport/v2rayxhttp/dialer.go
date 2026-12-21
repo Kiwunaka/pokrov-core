@@ -126,7 +126,7 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, body i
 	go func() {
 		resp, err := c.client.Do(req)
 		if err != nil {
-			if !uploadOnly { // stream-down is enough
+			if !uploadOnly && ctx.Err() == nil {
 				c.closed.Store(true)
 			}
 			gotConn.Close()
@@ -162,7 +162,9 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, body i
 	if c.httpVersion != "1.1" {
 		resp, err := c.client.Do(req)
 		if err != nil {
-			c.closed.Store(true)
+			if ctx.Err() == nil {
+				c.closed.Store(true)
+			}
 			return err
 		}
 		io.Copy(io.Discard, resp.Body)

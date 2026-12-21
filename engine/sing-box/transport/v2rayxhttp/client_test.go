@@ -153,3 +153,25 @@ func TestXmuxMaxConnectionsBoundsPendingTLS(t *testing.T) {
 		t.Fatalf("xmux maxConnections=2 opened %d pending TLS sockets", count)
 	}
 }
+
+func TestCancelledStreamPreservesSharedHTTPClient(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	defer server.Close()
+	client := &DefaultDialerClient{ctx: context.Background(), client: server.Client(), options: &option.V2RayXHTTPBaseOptions{}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	stream, _, _, err := client.OpenStream(ctx, server.URL, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream.Close()
+	reader := stream.(*WaitReadCloser)
+	select {
+	case <-reader.ctx.Done():
+	case <-ctx.Done():
+		t.Fatal("request not cancelled")
+	}
+	if client.IsClosed() {
+		t.Fatal("cancelled stream retired shared client")
+	}
+}
