@@ -5,6 +5,7 @@ POKROV Core includes and links third-party software.
 - sing-box and related SagerNet modules: GPL-3.0-or-later. The embedded engine license is retained at `engine/sing-box/LICENSE`.
   The default-off managed Hysteria2 lab uses this existing embedded engine and
   adds no second implementation or dependency.
+- DNS connection pool and selected transport fixes adapted from [Hiddify sing-box](https://github.com/hiddify/hiddify-sing-box/tree/1d1db27bf3c6dbc52eed0ab9af3b4caee57f940d), under the embedded sing-box license.
 - ray2sing converter: CC0-1.0. Its license is retained at `ray2sing/LICENSE`.
 - warp-plus helper: MIT. Its license is retained at `third_party/warp-plus/LICENSE`.
 - AmneziaWG Go `v0.2.16`: MIT. Its exact module sum and bounded AWG2 usage are

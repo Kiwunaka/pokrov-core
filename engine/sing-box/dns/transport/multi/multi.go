@@ -114,7 +114,7 @@ func (m *Transport) exchangeSerial(parent context.Context, msg *mDNS.Msg) (*mDNS
 		}
 		var change bool
 		resp, change = m.filterBlocked(resp)
-		if len(resp.Answer) > 0 {
+		if len(resp.Answer) > 0 || (!change && isNoData(resp)) {
 			return resp, nil
 		}
 		if !change {
@@ -185,7 +185,7 @@ func (m *Transport) exchangeParallel(parent context.Context, msg *mDNS.Msg) (*mD
 				continue
 			}
 			resp, change := m.filterBlocked(r.resp)
-			if len(resp.Answer) > 0 {
+			if len(resp.Answer) > 0 || (!change && isNoData(resp)) {
 				cancel() // stop others
 				return resp, nil
 			}
@@ -252,4 +252,18 @@ func (m *Transport) isBlocked(ip net.IP) bool {
 
 func (t *Transport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
 	go func() { callback(t.Exchange(ctx, message)) }()
+}
+
+// A successful negative reply carries an SOA. Empty replies produced by
+// address filtering must still try another resolver.
+func isNoData(msg *mDNS.Msg) bool {
+	if msg.Rcode != mDNS.RcodeSuccess || len(msg.Answer) != 0 {
+		return false
+	}
+	for _, record := range msg.Ns {
+		if _, ok := record.(*mDNS.SOA); ok {
+			return true
+		}
+	}
+	return false
 }
