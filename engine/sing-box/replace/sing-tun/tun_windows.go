@@ -65,6 +65,8 @@ func New(options Options) (WinTun, error) {
 	return nativeTun, nil
 }
 
+func (t *NativeTun) IPv6Disabled() bool { return len(t.options.Inet6Address) == 0 }
+
 func (t *NativeTun) configure() error {
 	if t.options.EXP_ExternalConfiguration {
 		return nil
@@ -89,6 +91,13 @@ func (t *NativeTun) configure() error {
 			if err != nil {
 				return E.Cause(err, "set ipv4 dns")
 			}
+		}
+	}
+	// Only fall back when WFP will block IPv6 outside the IPv4 tunnel.
+	if len(t.options.Inet6Address) > 0 && len(t.options.Inet4Address) > 0 && t.options.AutoRoute && t.options.StrictRoute {
+		if _, err := luid.IPInterface(winipcfg.AddressFamily(windows.AF_INET6)); errors.Is(err, windows.ERROR_NOT_FOUND) {
+			t.options.Inet6Address = nil
+			t.options.Inet6RouteAddress = nil
 		}
 	}
 	if len(t.options.Inet6Address) > 0 {

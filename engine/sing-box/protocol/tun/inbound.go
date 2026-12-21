@@ -451,6 +451,11 @@ func (t *Inbound) Start(stage adapter.StartStage) error {
 		if err != nil {
 			return E.Cause(err, "configure tun interface")
 		}
+		if device, ok := tunInterface.(interface{ IPv6Disabled() bool }); ok && device.IPv6Disabled() && len(t.tunOptions.Inet6Address) > 0 {
+			t.logger.Warn("IPv6 unavailable on TUN, using IPv4 with strict routing")
+			t.tunOptions.Inet6Address = nil
+			t.tunOptions.Inet6RouteAddress = nil
+		}
 		t.logger.Trace("creating stack")
 		t.tunIf = tunInterface
 		if err := t.ctx.Err(); err != nil {
