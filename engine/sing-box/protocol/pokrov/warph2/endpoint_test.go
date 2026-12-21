@@ -109,7 +109,7 @@ func TestHTTP2CapsuleTransferAndCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	e := &Endpoint{ctx: ctx, dialer: localDialer{}, options: option.WireGuardWARPEndpointOptions{ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: uint16(address.Port)}}}
-	current, err := e.connect(testTLSConfig(t, server))
+	current, err := e.connect(ctx, testTLSConfig(t, server))
 	if err != nil {
 		t.Fatal(err)
 	}

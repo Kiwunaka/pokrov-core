@@ -44,9 +44,7 @@ type Endpoint struct {
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.AwgEndpointOptions) (adapter.Endpoint, error) {
-	if options.MTU == 0 {
-		options.MTU = 1408
-	}
+	options.MTU = adapter.TunnelMTU(ctx, options.MTU, options.Detour != "")
 	if err := validateEndpointOptions(options); err != nil {
 		return nil, err
 	}

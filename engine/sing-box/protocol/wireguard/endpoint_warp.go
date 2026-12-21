@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"math/rand"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -145,9 +145,26 @@ func NewWARPEndpoint(ctx context.Context, router adapter.Router, logger log.Cont
 	return warpEndpoint, nil
 }
 
+// Only advertise provider ports. A configured port pins the peer.
+func warpPorts(pinned uint16, offered []int) []uint16 {
+	if pinned != 0 {
+		return []uint16{pinned}
+	}
+	var ports []uint16
+	for _, port := range offered {
+		if port > 0 && port <= 65535 && !slices.Contains(ports, uint16(port)) {
+			ports = append(ports, uint16(port))
+			if len(ports) == 3 {
+				break
+			}
+		}
+	}
+	return ports
+}
+
 func warpWireGuardOptions(options option.WireGuardWARPEndpointOptions, config *C.WARPConfig) (option.WireGuardEndpointOptions, error) {
 	var out option.WireGuardEndpointOptions
-	if len(config.Peers) == 0 || len(config.Peers[0].Endpoint.Ports) == 0 {
+	if len(config.Peers) == 0 {
 		return out, E.New("WARP profile contains no usable peer")
 	}
 	var addresses badoption.Listable[netip.Prefix]
@@ -181,16 +198,14 @@ func warpWireGuardOptions(options option.WireGuardWARPEndpointOptions, config *C
 			return out, E.New("WARP profile contains an invalid peer address")
 		}
 	}
-	port := peer.Endpoint.Ports[rand.Intn(len(peer.Endpoint.Ports))]
-	if port < 1 || port > 65535 {
+	ports := warpPorts(options.ServerPort, peer.Endpoint.Ports)
+	if len(ports) == 0 {
 		return out, E.New("WARP profile contains an invalid peer port")
 	}
 	if options.Server != "" {
 		peerAddress = options.Server
 	}
-	if options.ServerPort != 0 {
-		port = int(options.ServerPort)
-	}
+
 	if peerAddress == "" {
 		return out, E.New("WARP profile contains no peer address")
 	}
@@ -208,7 +223,8 @@ func warpWireGuardOptions(options option.WireGuardWARPEndpointOptions, config *C
 		PrivateKey:                 config.PrivateKey,
 		Peers: []option.WireGuardPeer{{
 			Address:   peerAddress,
-			Port:      uint16(port),
+			Port:      ports[0],
+			WARPPorts: ports[1:],
 			PublicKey: peer.PublicKey,
 			Reserved:  reserved,
 			AllowedIPs: badoption.Listable[netip.Prefix]{

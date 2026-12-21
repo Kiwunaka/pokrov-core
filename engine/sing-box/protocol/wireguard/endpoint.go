@@ -47,6 +47,7 @@ type Endpoint struct {
 	localAddresses []netip.Prefix
 	endpoint       *wireguard.Endpoint
 	bindAccess     sync.Mutex
+	stopCheck      context.CancelFunc
 	started        atomic.Bool
 	ready          atomic.Bool
 }
@@ -111,7 +112,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		},
 		Tag:        tag,
 		Name:       options.Name,
-		MTU:        options.MTU,
+		MTU:        adapter.TunnelMTU(ctx, options.MTU, options.Detour != ""),
 		Address:    options.Address,
 		PrivateKey: options.PrivateKey,
 		ListenPort: options.ListenPort,
@@ -121,6 +122,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		Peers: common.Map(options.Peers, func(it option.WireGuardPeer) wireguard.PeerOptions {
 			return wireguard.PeerOptions{
 				Endpoint:                    M.ParseSocksaddrHostPort(it.Address, it.Port),
+				WARPPorts:                   it.WARPPorts,
 				PublicKey:                   it.PublicKey,
 				PreSharedKey:                it.PreSharedKey,
 				AllowedIPs:                  it.AllowedIPs,
@@ -149,29 +151,46 @@ func (w *Endpoint) Start(stage adapter.StartStage) error {
 		if err != nil {
 			return err
 		}
+		w.bindAccess.Lock()
 		w.started.Store(true)
-		go w.readyChecker()
+		w.startCheck()
+		w.bindAccess.Unlock()
 	}
 	return nil
 }
-func (w *Endpoint) readyChecker() {
+
+// Caller holds bindAccess. Only the newest network can publish readiness.
+func (w *Endpoint) startCheck() {
+	if w.stopCheck != nil {
+		w.stopCheck()
+	}
+	w.ready.Store(false)
+	ctx, cancel := context.WithCancel(w.ctx)
+	w.stopCheck = cancel
+	go w.readyChecker(ctx)
+}
+func (w *Endpoint) readyChecker(parent context.Context) {
 
 	for i := 0; i < 30; i++ {
 		select {
-		case <-w.ctx.Done():
+		case <-parent.Done():
 			return
 		case <-time.After(time.Second):
 		}
-		ctx, cancel := context.WithTimeout(w.ctx, time.Second*5)
-		res, err := urltest.URLTest(ctx, "https://1.1.1.1", w)
+		if wireguard.WaitForNetwork(parent) != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+		res, err := urltest.OwnedURLTest(ctx, w)
 		cancel()
-		if res > 0 && res < 20000 && err == nil {
-			// select {
-			// case <-w.ctx.Done():
-			// 	return
-			// case <-time.After(time.Second):
-			// }
+		if res > 0 && err == nil {
+			w.bindAccess.Lock()
+			if parent.Err() != nil {
+				w.bindAccess.Unlock()
+				return
+			}
 			w.ready.Store(true)
+			w.bindAccess.Unlock()
 			if monitor := monitoring.Get(w.ctx); monitor != nil {
 				monitor.TestNow(w.Tag())
 			}
@@ -187,6 +206,9 @@ func (w *Endpoint) IsReady() bool {
 func (w *Endpoint) Close() error {
 	w.bindAccess.Lock()
 	w.started.Store(false)
+	if w.stopCheck != nil {
+		w.stopCheck()
+	}
 	w.bindAccess.Unlock()
 	return w.endpoint.Close()
 }
@@ -204,6 +226,7 @@ func (w *Endpoint) updateBind(ctx context.Context) {
 	if ctx.Err() != nil || !w.started.Load() {
 		return
 	}
+	w.startCheck()
 	err := w.endpoint.BindUpdate()
 	if err != nil {
 		w.logger.Error(E.Cause(err, "update bind"))

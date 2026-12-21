@@ -3,6 +3,8 @@ package wireguard
 import (
 	"context"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 	"net"
 	"net/netip"
 	"testing"
@@ -42,5 +44,35 @@ func TestDetourDoesNotHoldSendOrClose(t *testing.T) {
 	b.Close()
 	if ctx.Err() != nil || send() != net.ErrClosed {
 		t.Fatal("stalled close")
+	}
+}
+
+func TestNetworkWaitRequiresBothWakesAndAllowsCancellation(t *testing.T) {
+	ctx := pause.WithDefaultManager(context.Background())
+	manager := service.FromContext[pause.Manager](ctx)
+	manager.DevicePause()
+	manager.NetworkPause()
+	done := make(chan error, 1)
+	go func() { done <- WaitForNetwork(ctx) }()
+	manager.DeviceWake()
+	select {
+	case <-done:
+		t.Fatal("network still paused")
+	case <-time.After(20 * time.Millisecond):
+	}
+	manager.NetworkWake()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("lost wake")
+	}
+	manager.DevicePause()
+	ctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if WaitForNetwork(ctx) != context.Canceled {
+		t.Fatal("cancel ignored")
 	}
 }

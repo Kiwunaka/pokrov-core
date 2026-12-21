@@ -43,6 +43,7 @@ type EndpointOptions struct {
 }
 
 type PeerOptions struct {
+	WARPPorts                   []uint16
 	Endpoint                    M.Socksaddr
 	PublicKey                   string
 	PreSharedKey                string

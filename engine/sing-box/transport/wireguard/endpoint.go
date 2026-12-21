@@ -56,6 +56,7 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 	var peers []peerConfig
 	for peerIndex, rawPeer := range options.Peers {
 		peer := peerConfig{
+			warpPorts:  rawPeer.WARPPorts,
 			allowedIPs: rawPeer.AllowedIPs,
 			keepalive:  rawPeer.PersistentKeepaliveInterval,
 		}
@@ -144,7 +145,7 @@ func (e *Endpoint) Start(postStart bool) error {
 	if isUDPListener {
 		listenerControl, egressEnabled := udpListener.UDPListenerControl()
 		standardBind := conn.NewStdNetBind(listenerControl).(*conn.StdNetBind)
-		if e.options.ListenPort == 0 && len(e.peers) == 1 && e.peers[0].endpoint.IsValid() {
+		if e.options.ListenPort == 0 && len(e.peers) == 1 && e.peers[0].endpoint.IsValid() && len(e.peers[0].warpPorts) == 0 {
 			standardBind.SetSinglePeerMode()
 		}
 		if egressEnabled {
@@ -174,7 +175,7 @@ func (e *Endpoint) Start(postStart bool) error {
 		)
 		if len(e.peers) == 1 {
 			reserved = e.peers[0].reserved
-			if e.peers[0].endpoint.IsValid() {
+			if e.peers[0].endpoint.IsValid() && len(e.peers[0].warpPorts) == 0 {
 				isConnect = true
 				connectAddr = e.peers[0].endpoint
 			}
@@ -203,9 +204,9 @@ func (e *Endpoint) Start(postStart bool) error {
 	wgDevice := device.NewDevice(e.options.Context, e.returnDevice, bind, logger, e.options.Workers)
 	wgDevice.HNoise = e.options.Noise
 	e.tunDevice.SetDevice(wgDevice)
-	domainPeers := make(map[device.NoisePublicKey]*peerConfig)
+	resolvingPeers := make(map[device.NoisePublicKey]*peerConfig)
 	for peerIndex, peer := range e.peers {
-		if !peer.destination.IsDomain() {
+		if !peer.destination.IsDomain() && len(peer.warpPorts) == 0 {
 			continue
 		}
 		var publicKey device.NoisePublicKey
@@ -214,29 +215,37 @@ func (e *Endpoint) Start(postStart bool) error {
 			wgDevice.Close()
 			return E.Cause(err, "decode public key for peer ", peerIndex)
 		}
-		domainPeers[publicKey] = &e.peers[peerIndex]
+		resolvingPeers[publicKey] = &e.peers[peerIndex]
 	}
-	if len(domainPeers) > 0 {
+	if len(resolvingPeers) > 0 {
 		wgDevice.SetEndpointResolverFunc(func(publicKey device.NoisePublicKey) ([]conn.Endpoint, error) {
-			peer, found := domainPeers[publicKey]
+			peer, found := resolvingPeers[publicKey]
 			if !found {
 				return nil, nil
 			}
-			addresses, lookupErr := e.options.ResolvePeer(peer.destination.Fqdn)
-			if lookupErr != nil {
-				return nil, lookupErr
+			addresses := []netip.Addr{peer.endpoint.Addr()}
+			port := peer.endpoint.Port()
+			if peer.destination.IsDomain() {
+				var lookupErr error
+				addresses, lookupErr = e.options.ResolvePeer(peer.destination.Fqdn)
+				if lookupErr != nil {
+					return nil, lookupErr
+				}
+				port = peer.destination.Port
 			}
-			endpoints := make([]conn.Endpoint, 0, len(addresses))
+			var endpoints []conn.Endpoint
 			for _, address := range addresses {
-				destination := netip.AddrPortFrom(address, peer.destination.Port)
-				if peer.reserved != ([3]uint8{}) {
-					bind.SetReservedForEndpoint(destination, peer.reserved)
+				for _, candidate := range append([]uint16{port}, peer.warpPorts...) {
+					destination := netip.AddrPortFrom(address, candidate)
+					if peer.reserved != ([3]uint8{}) {
+						bind.SetReservedForEndpoint(destination, peer.reserved)
+					}
+					endpoint, parseErr := bind.ParseEndpoint(destination.String())
+					if parseErr != nil {
+						return nil, parseErr
+					}
+					endpoints = append(endpoints, endpoint)
 				}
-				endpoint, parseErr := bind.ParseEndpoint(destination.String())
-				if parseErr != nil {
-					return nil, parseErr
-				}
-				endpoints = append(endpoints, endpoint)
 			}
 			return endpoints, nil
 		})
@@ -249,7 +258,7 @@ func (e *Endpoint) Start(postStart bool) error {
 	err = wgDevice.IpcSet(ipcConf.String())
 	if err != nil {
 		wgDevice.Close()
-		return E.Cause(err, "setup wireguard: \n", ipcConf.String())
+		return E.New("wireguard peer setup failed")
 	}
 	e.device = wgDevice
 	e.pause = service.FromContext[pause.Manager](e.options.Context)
@@ -316,6 +325,7 @@ func (e *Endpoint) onPauseUpdated(event int) {
 }
 
 type peerConfig struct {
+	warpPorts       []uint16
 	destination     M.Socksaddr
 	endpoint        netip.AddrPort
 	publicKeyHex    string
@@ -348,4 +358,31 @@ func (e *Endpoint) IsReady() bool {
 		return false
 	}
 	return e.device.IsUnderLoad()
+}
+
+// WaitForNetwork defers checks across both kinds of pause. A replaced
+// endpoint must also be able to leave while the device is still asleep.
+func WaitForNetwork(ctx context.Context) error {
+	manager := service.FromContext[pause.Manager](ctx)
+	if manager == nil || (!manager.IsDevicePaused() && !manager.IsNetworkPaused()) {
+		return ctx.Err()
+	}
+	wake := make(chan struct{}, 1)
+	callback := manager.RegisterCallback(func(event int) {
+		if event == pause.EventDeviceWake || event == pause.EventNetworkWake {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer manager.UnregisterCallback(callback)
+	for manager.IsDevicePaused() || manager.IsNetworkPaused() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wake:
+		}
+	}
+	return ctx.Err()
 }

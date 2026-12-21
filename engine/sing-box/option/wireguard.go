@@ -28,6 +28,7 @@ type WireGuardEndpointOptions struct {
 }
 
 type WireGuardPeer struct {
+	WARPPorts                   []uint16                         `json:"-"`
 	Address                     string                           `json:"address,omitempty"`
 	Port                        uint16                           `json:"port,omitempty"`
 	PublicKey                   string                           `json:"public_key,omitempty"`

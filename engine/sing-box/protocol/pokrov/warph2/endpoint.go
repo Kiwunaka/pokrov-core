@@ -46,20 +46,22 @@ const serverName = "consumer-masque.cloudflareclient.com"
 // existing userspace device provides TCP/UDP sockets; no second TUN is opened.
 type Endpoint struct {
 	endpoint.Adapter
-	ctx       context.Context
-	cancel    context.CancelFunc
-	logger    log.ContextLogger
-	options   option.WireGuardWARPEndpointOptions
-	dialer    N.Dialer
-	dnsRouter adapter.DNSRouter
-	mu        sync.Mutex
-	device    wg.Device
-	current   *session
-	changed   chan struct{}
-	initErr   error
-	closed    bool
-	startOnce sync.Once
-	workers   sync.WaitGroup
+	ctx            context.Context
+	cancel         context.CancelFunc
+	logger         log.ContextLogger
+	options        option.WireGuardWARPEndpointOptions
+	dialer         N.Dialer
+	dnsRouter      adapter.DNSRouter
+	mu             sync.Mutex
+	device         wg.Device
+	current        *session
+	networkChanged chan struct{}
+	stopAttempt    context.CancelFunc
+	changed        chan struct{}
+	initErr        error
+	closed         bool
+	startOnce      sync.Once
+	workers        sync.WaitGroup
 }
 
 type session struct {
@@ -90,7 +92,7 @@ func New(ctx context.Context, logger log.ContextLogger, tag string, options opti
 	}
 	return &Endpoint{Adapter: endpoint.NewAdapter(C.TypeWARP, tag, []string{N.NetworkTCP, N.NetworkUDP}, dependencies),
 		ctx: ctx, cancel: cancel, logger: logger, options: options, dialer: outerDialer,
-		dnsRouter: service.FromContext[adapter.DNSRouter](ctx), changed: make(chan struct{})}, nil
+		dnsRouter: service.FromContext[adapter.DNSRouter](ctx), changed: make(chan struct{}), networkChanged: make(chan struct{}, 1)}, nil
 }
 
 func (e *Endpoint) Start(stage adapter.StartStage) error {
@@ -152,11 +154,29 @@ func (e *Endpoint) run() {
 	e.mu.Unlock()
 	go func() { defer e.workers.Done(); e.sendPackets(device) }()
 	for e.ctx.Err() == nil {
-		current, connectErr := e.connect(tlsConfig)
+		if wg.WaitForNetwork(e.ctx) != nil {
+			return
+		}
+		e.mu.Lock()
+		select {
+		case <-e.networkChanged:
+		default:
+		}
+		attempt, stop := context.WithCancel(e.ctx)
+		e.stopAttempt = stop
+		e.mu.Unlock()
+		current, connectErr := e.connect(attempt, tlsConfig)
 		if connectErr == nil {
 			e.mu.Lock()
+			if attempt.Err() != nil && !e.closed {
+				e.mu.Unlock()
+				current.close()
+				stop()
+				continue
+			}
 			if e.closed {
 				e.mu.Unlock()
+				stop()
 				current.close()
 				return
 			}
@@ -172,6 +192,7 @@ func (e *Endpoint) run() {
 			}
 			e.mu.Unlock()
 		}
+		stop()
 		if e.ctx.Err() != nil {
 			return
 		}
@@ -180,6 +201,7 @@ func (e *Endpoint) run() {
 		select {
 		case <-e.ctx.Done():
 			return
+		case <-e.networkChanged:
 		case <-time.After(5 * time.Second):
 		}
 	}
@@ -306,7 +328,7 @@ func profileTLS(config *C.WARPConfig) (*tls.Config, error) {
 		}}, nil
 }
 
-func (e *Endpoint) connect(tlsConfig *tls.Config) (*session, error) {
+func (e *Endpoint) connect(parent context.Context, tlsConfig *tls.Config) (*session, error) {
 	address := M.ParseSocksaddrHostPort("162.159.198.2", 443)
 	if e.options.Server != "" {
 		address = M.ParseSocksaddrHostPort(e.options.Server, 443)
@@ -329,7 +351,7 @@ func (e *Endpoint) connect(tlsConfig *tls.Config) (*session, error) {
 			}
 			return secure, nil
 		}}
-	ctx, cancel := context.WithCancel(e.ctx)
+	ctx, cancel := context.WithCancel(parent)
 	reader, writer := io.Pipe()
 	request, err := http.NewRequestWithContext(ctx, http.MethodConnect, "https://cloudflareaccess.com", reader)
 	if err != nil {
@@ -509,6 +531,13 @@ func (e *Endpoint) InitializationError() error {
 }
 func (e *Endpoint) InterfaceUpdated(context.Context) {
 	e.mu.Lock()
+	if e.stopAttempt != nil {
+		e.stopAttempt()
+	}
+	select {
+	case e.networkChanged <- struct{}{}:
+	default:
+	}
 	current := e.current
 	e.mu.Unlock()
 	if current != nil {
