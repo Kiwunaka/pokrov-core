@@ -184,6 +184,10 @@ func (s *StartedService) startOrReloadServiceImp(profileOptions *option.Options,
 		return os.ErrInvalid
 	}
 	oldInstance := s.instance
+	if oldInstance != nil && s.serviceStatus.Status == ServiceStatus_STARTED && oldInstance.updateProbeURLs(profileContent, options) {
+		s.serviceAccess.Unlock()
+		return nil
+	}
 	if oldInstance != nil {
 		s.updateStatus(ServiceStatus_STOPPING)
 		s.serviceAccess.Unlock()

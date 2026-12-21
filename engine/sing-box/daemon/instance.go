@@ -22,6 +22,8 @@ import (
 )
 
 type Instance struct {
+	sourceProfile         string
+	sourceOverrides       *OverrideOptions
 	ctx                   context.Context
 	cancel                context.CancelFunc
 	instance              *box.Box
@@ -82,7 +84,16 @@ func (s *StartedService) newInstance(profileContent string, overrideOptions *Ove
 		// cancel()
 		return nil, err
 	}
-	return s.newInstanceOptions(options, overrideOptions)
+	instance, err := s.newInstanceOptions(options, overrideOptions)
+	if err == nil {
+		instance.sourceProfile = profileContent
+		if overrideOptions != nil {
+			instance.sourceOverrides = &OverrideOptions{AutoRedirect: overrideOptions.AutoRedirect,
+				IncludePackage: append([]string(nil), overrideOptions.IncludePackage...),
+				ExcludePackage: append([]string(nil), overrideOptions.ExcludePackage...)}
+		}
+	}
+	return instance, err
 }
 func (s *StartedService) newInstanceOptions(options option.Options, overrideOptions *OverrideOptions) (*Instance, error) {
 	ctx := s.ctx

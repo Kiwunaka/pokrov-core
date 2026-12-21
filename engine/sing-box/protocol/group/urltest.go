@@ -137,6 +137,18 @@ func (s *URLTest) PerformUpdateCheck() {
 	s.group.performUpdateCheck()
 }
 
+func (g *URLTestGroup) probeURL() string {
+	if override := g.probeOverride.Load(); override != nil {
+		return *override
+	}
+	return g.link
+}
+
+func (s *URLTest) UpdateProbeURL(link string) {
+	s.group.probeOverride.Store(&link)
+	s.InterfaceUpdated(s.group.ctx)
+}
+
 func (s *URLTest) InterfaceUpdated(ctx context.Context) {
 	group := s.group
 	if group == nil {
@@ -276,6 +288,7 @@ type URLTestGroup struct {
 	cancel                       context.CancelFunc
 	refresh                      atomic.Bool
 	networkEpoch                 atomic.Uint64
+	probeOverride                atomic.Pointer[string]
 	lastFull                     time.Time
 	lastTransfer                 time.Time
 	transfer                     atomic.Pointer[transferChoice]
@@ -495,7 +508,7 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 	}()
 	force = g.refresh.Swap(false) || force
 	members := g.probeMembers(force)
-	result := URLTestOutbounds(ctx, g.outbound, g.history, g.logger, members, g.link, g.interval, force)
+	result := URLTestOutbounds(ctx, g.outbound, g.history, g.logger, members, g.probeURL(), g.interval, force)
 	g.performUpdateCheck()
 	return result, nil
 }

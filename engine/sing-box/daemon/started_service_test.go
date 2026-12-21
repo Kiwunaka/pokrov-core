@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 )
@@ -119,4 +121,28 @@ func (h *recordingPlatformHandler) SetSystemProxyEnabled(bool) error { return ni
 
 func (h *recordingPlatformHandler) WriteDebugMessage(message string) {
 	h.debugMessages = append(h.debugMessages, message)
+}
+
+func TestProbeReloadKeepsTunnelOnlyForOwnedURLChanges(t *testing.T) {
+	s := NewStartedService(ServiceOptions{Context: include.Context(context.Background()), Handler: &recordingPlatformHandler{}, LogMaxLines: 4})
+	defer s.Close()
+	profile := func(link string) string {
+		return `{"outbounds":[{"type":"urltest","tag":"auto","outbounds":["stop"],"url":"` + link + `"},{"type":"block","tag":"stop"}]}`
+	}
+	if err := s.StartOrReloadService(profile(urltest.ProtectedProbeURL), nil); err != nil {
+		t.Fatal(err)
+	}
+	original := s.Instance()
+	if err := s.StartOrReloadService(profile(urltest.ProtectedReserveProbeURL), nil); err != nil {
+		t.Fatal(err)
+	}
+	if original != s.Instance() {
+		t.Fatal("probe-only reload replaced tunnel")
+	}
+	if original.updateProbeURLs(profile(urltest.ProtectedProbeURL), &OverrideOptions{AutoRedirect: true}) {
+		t.Fatal("ignored override change")
+	}
+	if original.updateProbeURLs(strings.ReplaceAll(profile(urltest.ProtectedProbeURL), "stop", "other"), nil) {
+		t.Fatal("ignored outbound change")
+	}
 }
