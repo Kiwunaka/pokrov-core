@@ -2,6 +2,7 @@ package hcore
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	hcommon "github.com/Kiwunaka/POKROV-core/v2/hcommon"
@@ -22,9 +23,16 @@ func (s *CoreService) Close(ctx context.Context, closeReq *CloseRequest) (*hcomm
 	return &hcommon.Empty{}, nil
 }
 
+var devicePauseMu sync.Mutex
+
 func Pause() {
+	devicePauseMu.Lock()
+	defer devicePauseMu.Unlock()
 	if box := static.Instance(); box != nil {
 		if manager := box.PauseManager(); manager != nil {
+			if core := box.Box(); core != nil {
+				core.CloseIdleConnections()
+			}
 			manager.DevicePause()
 			if C.IsIos {
 				if static.endPauseTimer == nil {
@@ -38,6 +46,8 @@ func Pause() {
 }
 
 func Wake() {
+	devicePauseMu.Lock()
+	defer devicePauseMu.Unlock()
 	if box := static.Instance(); box != nil {
 		if manager := box.PauseManager(); manager != nil {
 			// if !C.IsIos {

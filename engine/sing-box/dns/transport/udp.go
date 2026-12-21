@@ -87,6 +87,8 @@ func (t *UDPTransport) Close() error {
 	return t.multiplexer.Close()
 }
 
+func (t *UDPTransport) CloseIdleConnections() { t.multiplexer.connection.CloseIdle() }
+
 func (t *UDPTransport) Reset() {
 	t.multiplexer.Reset()
 }

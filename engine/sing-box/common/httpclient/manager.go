@@ -153,6 +153,14 @@ func (m *Manager) resolveShared(tag string) (*sharedManagedTransport, error) {
 	return sharedTransport, nil
 }
 
+func (m *Manager) CloseIdleConnections() {
+	m.access.Lock()
+	defer m.access.Unlock()
+	for _, transport := range m.managedTransports {
+		transport.CloseIdleConnections()
+	}
+}
+
 func (m *Manager) ResetNetwork() {
 	m.access.Lock()
 	defer m.access.Unlock()

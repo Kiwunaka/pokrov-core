@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,6 +33,7 @@ type CommandServer struct {
 	platformWrapper   *platformInterfaceWrapper
 	grpcServer        *grpc.Server
 	listener          net.Listener
+	pauseMu           sync.Mutex
 	endPauseTimer     *time.Timer
 	operationalEvents *operationalEventEmitter
 	vkCaptcha         *vkCaptchaBroker
@@ -291,9 +293,14 @@ func (s *CommandServer) NeedFindProcess() bool {
 }
 
 func (s *CommandServer) Pause() {
+	s.pauseMu.Lock()
+	defer s.pauseMu.Unlock()
 	instance := s.StartedService.Instance()
 	if instance == nil || instance.PauseManager() == nil {
 		return
+	}
+	if core := instance.Box(); core != nil {
+		core.CloseIdleConnections()
 	}
 	instance.PauseManager().DevicePause()
 	if C.IsIos {
@@ -306,6 +313,8 @@ func (s *CommandServer) Pause() {
 }
 
 func (s *CommandServer) Wake() {
+	s.pauseMu.Lock()
+	defer s.pauseMu.Unlock()
 	instance := s.StartedService.Instance()
 	if instance == nil || instance.PauseManager() == nil {
 		return

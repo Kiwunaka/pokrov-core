@@ -154,6 +154,14 @@ func (t *HTTPSTransport) Close() error {
 	return nil
 }
 
+func (t *HTTPSTransport) CloseIdleConnections() {
+	t.transportAccess.Lock()
+	h := t.transport
+	t.transportAccess.Unlock()
+	h.http2Transport.CloseIdleConnections()
+	h.httpTransport.CloseIdleConnections()
+}
+
 func (t *HTTPSTransport) Reset() {
 	t.transportAccess.Lock()
 	defer t.transportAccess.Unlock()

@@ -93,6 +93,8 @@ func (t *TLSTransport) Close() error {
 	return t.multiplexer.Close()
 }
 
+func (t *TLSTransport) CloseIdleConnections() { t.multiplexer.connection.CloseIdle() }
+
 func (t *TLSTransport) Reset() {
 	t.multiplexer.Reset()
 }

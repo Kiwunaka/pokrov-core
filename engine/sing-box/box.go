@@ -771,6 +771,17 @@ func (s *Box) closeWithTimeout(name string, timeout time.Duration, closeFn func(
 	}
 
 }
+func (s *Box) CloseIdleConnections() {
+	if client, ok := s.httpClientService.(interface{ CloseIdleConnections() }); ok {
+		client.CloseIdleConnections()
+	}
+	for _, transport := range s.dnsTransport.Transports() {
+		if idle, ok := transport.(interface{ CloseIdleConnections() }); ok {
+			idle.CloseIdleConnections()
+		}
+	}
+}
+
 func (s *Box) Network() adapter.NetworkManager {
 	return s.network
 }

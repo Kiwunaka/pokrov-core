@@ -87,6 +87,8 @@ func (t *TCPTransport) Close() error {
 	return t.multiplexer.Close()
 }
 
+func (t *TCPTransport) CloseIdleConnections() { t.multiplexer.connection.CloseIdle() }
+
 func (t *TCPTransport) Reset() {
 	t.multiplexer.Reset()
 }
