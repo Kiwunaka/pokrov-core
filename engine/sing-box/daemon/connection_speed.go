@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	C "github.com/sagernet/sing-box/constant"
@@ -27,6 +28,53 @@ type speedTestResult struct {
 // profile. Keeping a reference to the leaf avoids redialling through a new
 // selector result in the middle of the test.
 func (s *StartedService) ConnectionSpeedTest(interrupted func() bool) (string, error) {
+	return s.runRouteCheck(interrupted, 55*time.Second, func(ctx context.Context, client *http.Client) (any, error) {
+		return measureConnectionSpeed(ctx, client, speedTestEndpoint)
+	})
+}
+
+// CheckServices is explicitly requested by the host. A successful response
+// describes HTTPS reachability only, never login or region eligibility.
+func (s *StartedService) CheckServices(interrupted func() bool) (string, error) {
+	return s.runRouteCheck(interrupted, 20*time.Second, checkServices)
+}
+
+func checkServices(ctx context.Context, client *http.Client) (any, error) {
+	services := map[string]string{
+		"youtube": "www.youtube.com", "telegram": "web.telegram.org", "instagram": "www.instagram.com",
+		"chatgpt": "chatgpt.com", "gemini": "gemini.google.com", "discord": "discord.com", "tiktok": "www.tiktok.com",
+	}
+	result := make(map[string]int, len(services))
+	var mu sync.Mutex
+	var workers sync.WaitGroup
+	slots := make(chan struct{}, 3)
+	for name, host := range services {
+		workers.Go(func() {
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-ctx.Done():
+				return
+			}
+			attempt, cancel := context.WithTimeout(ctx, 6*time.Second)
+			defer cancel()
+			req, _ := http.NewRequestWithContext(attempt, http.MethodGet, "https://"+host+"/", nil)
+			resp, err := client.Do(req)
+			status := 0
+			if err == nil {
+				status = resp.StatusCode
+				resp.Body.Close()
+			}
+			mu.Lock()
+			result[name] = status
+			mu.Unlock()
+		})
+	}
+	workers.Wait()
+	return result, ctx.Err()
+}
+
+func (s *StartedService) runRouteCheck(interrupted func() bool, timeout time.Duration, check func(context.Context, *http.Client) (any, error)) (string, error) {
 	if !s.serviceAccess.TryRLock() {
 		return "", errors.New("speed_test_unavailable")
 	}
@@ -47,9 +95,7 @@ func (s *StartedService) ConnectionSpeedTest(interrupted func() bool) (string, e
 		return "", errors.New("speed_test_unavailable")
 	}
 
-	// The upload and download share a deadline. At 1 Mbit/s the 4 MB
-	// transfer alone takes 32 seconds, before the initial connection.
-	ctx, cancel := context.WithTimeout(instance.ctx, 55*time.Second)
+	ctx, cancel := context.WithTimeout(instance.ctx, timeout)
 	defer cancel()
 	if interrupted != nil {
 		if interrupted() {
@@ -94,7 +140,7 @@ func (s *StartedService) ConnectionSpeedTest(interrupted func() bool) (string, e
 			return http.ErrUseLastResponse
 		},
 	}
-	result, err := measureConnectionSpeed(ctx, client, speedTestEndpoint)
+	result, err := check(ctx, client)
 	if err != nil {
 		return "", err
 	}

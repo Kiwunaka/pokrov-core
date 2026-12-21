@@ -39,3 +39,26 @@ func TestMeasureConnectionSpeedChecksBothTransferSizes(t *testing.T) {
 		})
 	}
 }
+
+type serviceTestTransport struct{}
+
+func (serviceTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme != "https" || req.URL.Path != "/" || req.Method != "GET" {
+		return nil, io.ErrUnexpectedEOF
+	}
+	status := 200
+	switch req.URL.Host {
+	case "chatgpt.com":
+		status = 403
+	case "discord.com":
+		return nil, io.ErrUnexpectedEOF
+	}
+	return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+}
+func TestServiceCheckDistinguishesDenialFromNetworkFailure(t *testing.T) {
+	result, err := checkServices(context.Background(), &http.Client{Transport: serviceTestTransport{}})
+	statuses := result.(map[string]int)
+	if err != nil || len(statuses) != 7 || statuses["youtube"] != 200 || statuses["chatgpt"] != 403 || statuses["discord"] != 0 {
+		t.Fatal(result, err)
+	}
+}

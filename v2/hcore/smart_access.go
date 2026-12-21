@@ -70,6 +70,18 @@ func ConnectionSpeedTest(interrupted func() bool) (string, error) {
 	return started.ConnectionSpeedTest(interrupted)
 }
 
+func CheckServices(interrupted func() bool) (string, error) {
+	if !static.lock.TryLock() {
+		return "", errors.New("service_check_unavailable")
+	}
+	started := static.StartedService
+	static.lock.Unlock()
+	if started == nil {
+		return "", errors.New("service_check_unavailable")
+	}
+	return started.CheckServices(interrupted)
+}
+
 func ConfigureSmartAccessRuntimeControl(profileDigest, configJSON string) (bool, error) {
 	static.lock.Lock()
 	defer static.lock.Unlock()

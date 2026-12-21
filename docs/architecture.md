@@ -47,6 +47,10 @@ After HTTPS succeeds, a TCP-only outbound reports `udp_status=limited`. When the
 
 Runtime endpoint probes and selector-group probes capture the current instance and selected proxy leaf. Direct, block, DNS and unsupported or cyclic groups cannot provide egress proof. A result from a different generation or selected leaf is discarded. The URL-test cache is diagnostic data and cannot complete an egress probe.
 
+Flat URL-test groups using the POKROV probe keep the best three recent routes, current selections and failed routes in the regular probe cycle. A full check includes the other routes on network change, manual refresh and hourly while active. Active groups compare two equally preferred TCP routes using the verified 64 KiB transfer. The comparison runs at most once per 15 minutes per group. It affects new TCP flows and expires on network change or dial failure.
+
+The optional desktop export `pokrovCoreCheckServicesV1` and mobile `CommandServer.checkServices` check seven fixed HTTPS home pages on explicit request. The result maps service names to HTTP status codes. Zero means no HTTP response. Redirects are returned without following them. A status alone cannot establish account or regional availability. A route change or cancellation invalidates the report. Desktop callers release the returned string with `freeString`.
+
 The YouTube outbound observes byte counts and timeouts on media connections. On a failed route it closes YouTube control and media sockets together so the player can request fresh media URLs through the reserve. Connections to other services keep their route. The client supplies the exits permitted by the country selection.
 
 Failed probes expose closed operation and cause fields, the observed OS error or HTTP status when present and stage timing. When both owned targets fail, the reserve's verdict includes the primary target's bounded diagnostic. Addresses, response bodies, profile material and raw command errors stay local. The public event envelope is defined by [core-event-abi.json](../config/core-event-abi.json).

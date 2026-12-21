@@ -679,6 +679,15 @@ func pokrovCoreConnectionSpeedTestV1(callback C.pokrov_core_interrupted_v1, owne
 	return C.CString(result)
 }
 
+//export pokrovCoreCheckServicesV1
+func pokrovCoreCheckServicesV1(callback C.pokrov_core_interrupted_v1, owner unsafe.Pointer) *C.char {
+	result, err := hcore.CheckServices(func() bool { return C.pokrov_core_is_interrupted_v1(callback, owner) != 0 })
+	if err != nil {
+		return C.CString("")
+	}
+	return C.CString(result)
+}
+
 //export pokrovCoreProbeCandidateV1
 func pokrovCoreProbeCandidateV1(config *C.char, probeID *C.char, timeoutMs C.int, bindInterface *C.char, callback C.pokrov_core_interrupted_v1, owner unsafe.Pointer) *C.char {
 	if config == nil || probeID == nil || bindInterface == nil || C.GoString(bindInterface) == "" {
