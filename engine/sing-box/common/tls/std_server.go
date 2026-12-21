@@ -266,6 +266,10 @@ func (c *STDServerConfig) certificateUpdated(path string) error {
 				return E.Cause(err, "reload certificate from ", c.certificatePath)
 			}
 			c.certificate = certificate
+			if c.keyPath == c.certificatePath {
+				// The exit publishes both PEM blocks in a single atomic rename.
+				c.key = certificate
+			}
 		case c.keyPath:
 			key, err := filemanager.ReadFile(c.ctx, c.keyPath)
 			if err != nil {
@@ -414,6 +418,8 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 		}
 		if len(options.Key) > 0 {
 			key = []byte(strings.Join(options.Key, "\n"))
+		} else if options.KeyPath != "" && options.KeyPath == options.CertificatePath && len(options.Certificate) == 0 {
+			key = certificate
 		} else if options.KeyPath != "" {
 			content, err := filemanager.ReadFile(ctx, options.KeyPath)
 			if err != nil {
