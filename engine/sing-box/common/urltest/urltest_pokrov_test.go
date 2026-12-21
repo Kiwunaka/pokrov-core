@@ -494,3 +494,12 @@ type ownedProbeDialer struct {
 func (d ownedProbeDialer) DialContext(ctx context.Context, _ string, destination M.Socksaddr) (net.Conn, error) {
 	return d.dial(ctx, destination)
 }
+
+func TestURLProbeDoesNotCountRedirectsOrDenials(t *testing.T) {
+	for _, status := range []int{200, 204, 302, 403, 503} {
+		err := acceptURLTestResponse(&http.Response{StatusCode: status, Body: http.NoBody}, false)
+		if (err == nil) != (status < 300) {
+			t.Fatal(status, err)
+		}
+	}
+}

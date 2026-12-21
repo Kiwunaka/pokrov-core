@@ -204,3 +204,30 @@ func TestURLTestPublishesSelectionDuringConcurrentReads(t *testing.T) {
 		t.Fatalf("final outbound is %q, want %q", tag, first.Tag())
 	}
 }
+
+func TestTransferChoiceRespectsPriorityAndRecovery(t *testing.T) {
+	h := urltest.NewHistoryStorage()
+	a := selectionTestOutbound{tag: "a"}
+	b := selectionTestOutbound{tag: "b"}
+	c := selectionTestOutbound{tag: "c"}
+	d := selectionTestOutbound{tag: "d"}
+	group := &URLTestGroup{history: h, outbounds: []adapter.Outbound{a, b, c, d}, interval: time.Minute, lastFull: time.Now(), preferredTags: []string{"a", "b"}}
+	for name, delay := range map[string]uint16{"a": 100, "b": 120, "c": 10, "d": 20} {
+		h.StoreURLTestHistory(name, &adapter.URLTestHistory{Time: time.Now(), Delay: delay})
+	}
+	group.transfer.Store(&transferChoice{faster: b, slower: "a", gain: 200, at: time.Now()})
+	if got, _ := group.Select("tcp"); got.Tag() != "b" {
+		t.Fatal("failed to choose faster preferred route")
+	}
+	if kept := group.probeMembers(false); len(kept) != 3 || kept[2].Tag() != "c" {
+		t.Fatal("wrong standby set")
+	}
+	group.networkEpoch.Add(1)
+	if got, _ := group.Select("tcp"); got.Tag() != "a" {
+		t.Fatal("carried transfer result across networks")
+	}
+	h.DeleteURLTestHistory("b")
+	if len(group.probeMembers(false)) != 4 {
+		t.Fatal("failed candidate parked")
+	}
+}

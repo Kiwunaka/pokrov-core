@@ -320,6 +320,9 @@ func urlTest(ctx context.Context, link string, detour N.Dialer, stage *atomic.Ui
 
 func acceptURLTestResponse(response *http.Response, ownedEgressProbe bool) error {
 	defer response.Body.Close()
+	if !ownedEgressProbe && (response.StatusCode < 200 || response.StatusCode >= 300) {
+		return fmt.Errorf("URL probe HTTP status %d", response.StatusCode)
+	}
 	if ownedEgressProbe && (response.StatusCode != http.StatusNoContent ||
 		response.Header.Get("X-Pokrov-Egress-Probe") != ProtectedProbeMarker) {
 		return errOwnedProbeResponseInvalid

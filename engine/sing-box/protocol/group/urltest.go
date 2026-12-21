@@ -142,6 +142,9 @@ func (s *URLTest) InterfaceUpdated(ctx context.Context) {
 	if group == nil {
 		return
 	}
+	group.networkEpoch.Add(1)
+	group.transfer.Store(nil)
+	group.refresh.Store(true)
 	if group.pause.IsDevicePaused() || group.pause.IsNetworkPaused() {
 		return
 	}
@@ -151,7 +154,7 @@ func (s *URLTest) InterfaceUpdated(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		group.CheckOutbounds(ctx, true)
+		group.CheckOutbounds(group.ctx, true)
 	}()
 }
 
@@ -228,6 +231,7 @@ func (g *URLTestGroup) dialFailed(ctx context.Context, tag string, err error) {
 	if ctx.Err() != nil {
 		return
 	}
+	g.transfer.Store(nil)
 	g.history.DeleteURLTestHistory(tag)
 	var hop *dialer.DetourError
 	if errors.As(err, &hop) {
@@ -269,6 +273,12 @@ type URLTestGroup struct {
 	idleTimeout                  time.Duration
 	history                      *urltest.HistoryStorage
 	checking                     atomic.Bool
+	cancel                       context.CancelFunc
+	refresh                      atomic.Bool
+	networkEpoch                 atomic.Uint64
+	lastFull                     time.Time
+	lastTransfer                 time.Time
+	transfer                     atomic.Pointer[transferChoice]
 	selection                    common.TypedValue[urlTestSelection]
 	interruptGroup               *interrupt.Group
 	interruptExternalConnections bool
@@ -297,7 +307,9 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 	if history == nil {
 		return nil, E.New("missing URL test history storage")
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	return &URLTestGroup{
+		cancel:                       cancel,
 		ctx:                          ctx,
 		outbound:                     outboundManager,
 		logger:                       logger,
@@ -323,24 +335,34 @@ func (g *URLTestGroup) PostStart() {
 }
 
 func (g *URLTestGroup) Touch() {
+	g.access.Lock()
+	defer g.access.Unlock()
 	if !g.started {
 		return
 	}
-	g.access.Lock()
-	defer g.access.Unlock()
 	if g.ticker != nil {
 		g.lastActive.Store(time.Now())
 		return
 	}
 	ticker := time.NewTicker(g.interval)
 	g.ticker = ticker
-	g.pauseCallback = pause.RegisterTicker(g.pause, ticker, g.interval, nil)
+	g.pauseCallback = pause.RegisterTicker(g.pause, ticker, g.interval, func() {
+		go func() {
+			if g.refresh.Load() && !g.pause.IsPaused() && g.ctx.Err() == nil {
+				g.CheckOutbounds(g.ctx, true)
+			}
+		}()
+	})
 	go g.loopCheck(ticker, g.close)
 }
 
 func (g *URLTestGroup) Close() error {
 	g.access.Lock()
 	defer g.access.Unlock()
+	g.started = false
+	if g.cancel != nil {
+		g.cancel()
+	}
 	if g.ticker == nil {
 		return nil
 	}
@@ -352,6 +374,14 @@ func (g *URLTestGroup) Close() error {
 	return nil
 }
 
+func (g *URLTestGroup) freshHistory(tag string) *adapter.URLTestHistory {
+	h := g.history.LoadURLTestHistory(tag)
+	if h != nil && len(g.outbounds) > 3 && g.interval > 0 && (g.link == "" || g.link == urltest.ProtectedProbeURL) && !h.Time.IsZero() && time.Since(h.Time) > 2*g.interval {
+		return nil
+	}
+	return h
+}
+
 func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 	var minDelay uint16
 	var minOutbound adapter.Outbound
@@ -360,7 +390,7 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 		if !common.Contains(g.preferredTags, detour.Tag()) || !common.Contains(detour.Network(), network) {
 			continue
 		}
-		if history := g.history.LoadURLTestHistory(RealTag(g.outbound, detour)); history != nil && history.Delay != 65535 {
+		if history := g.freshHistory(RealTag(g.outbound, detour)); history != nil && history.Delay != 65535 {
 			preferredAvailable = true
 			break
 		}
@@ -374,7 +404,7 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 		current = selected.udp
 	}
 	if current != nil {
-		if history := g.history.LoadURLTestHistory(RealTag(g.outbound, current)); history != nil && history.Delay != 65535 {
+		if history := g.freshHistory(RealTag(g.outbound, current)); history != nil && history.Delay != 65535 {
 			minOutbound = current
 			minDelay = history.Delay
 		}
@@ -390,7 +420,7 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 		if preferredAvailable && !common.Contains(g.preferredTags, detour.Tag()) {
 			continue
 		}
-		history := g.history.LoadURLTestHistory(RealTag(g.outbound, detour))
+		history := g.freshHistory(RealTag(g.outbound, detour))
 		if history == nil || history.Delay == 65535 {
 			continue
 		}
@@ -408,11 +438,18 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 		}
 		return nil, false
 	}
+	if network == N.NetworkTCP {
+		if choice := g.transfer.Load(); choice != nil && choice.epoch == g.networkEpoch.Load() && time.Since(choice.at) < 15*time.Minute && minOutbound.Tag() == choice.slower {
+			if h := g.freshHistory(choice.faster.Tag()); h != nil && h.Delay != 65535 && uint32(h.Delay) < uint32(minDelay)+uint32(choice.gain) {
+				return choice.faster, true
+			}
+		}
+	}
 	return minOutbound, true
 }
 
 func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{}) {
-	if time.Since(g.lastActive.Load()) > g.interval {
+	if !g.pause.IsPaused() && (g.refresh.Load() || time.Since(g.lastActive.Load()) > g.interval) {
 		g.lastActive.Store(time.Now())
 		g.CheckOutbounds(g.ctx, false)
 	}
@@ -434,6 +471,7 @@ func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{})
 			return
 		}
 		g.CheckOutbounds(g.ctx, false)
+		g.compareTransfers()
 	}
 }
 
@@ -449,8 +487,15 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 	if g.checking.Swap(true) {
 		return make(map[string]uint16), nil
 	}
-	defer g.checking.Store(false)
-	result := URLTestOutbounds(ctx, g.outbound, g.history, g.logger, g.outbounds, g.link, g.interval, force)
+	defer func() {
+		g.checking.Store(false)
+		if g.refresh.Load() && g.ctx.Err() == nil && !g.pause.IsPaused() {
+			go g.CheckOutbounds(g.ctx, true)
+		}
+	}()
+	force = g.refresh.Swap(false) || force
+	members := g.probeMembers(force)
+	result := URLTestOutbounds(ctx, g.outbound, g.history, g.logger, members, g.link, g.interval, force)
 	g.performUpdateCheck()
 	return result, nil
 }
