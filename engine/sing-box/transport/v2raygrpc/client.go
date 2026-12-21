@@ -31,7 +31,10 @@ type Client struct {
 	serviceName string
 	dialOptions []grpc.DialOption
 	conn        atomic.Pointer[grpc.ClientConn]
-	connAccess  sync.Mutex
+	roundMu     sync.Mutex
+	round       context.Context
+	endRound    context.CancelFunc
+	dialSlot    chan struct{}
 }
 
 func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayGRPCOptions, tlsConfig tls.Config) (adapter.V2RayClientTransport, error) {
@@ -71,31 +74,53 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		serverAddr:  serverAddr.String(),
 		serviceName: options.ServiceName,
 		dialOptions: dialOptions,
+		dialSlot:    make(chan struct{}, 1),
 	}, nil
 }
 
-func (c *Client) connect() (*grpc.ClientConn, error) {
-	conn := c.conn.Load()
-	if conn != nil && conn.GetState() != connectivity.Shutdown {
+func (c *Client) connect(ctx context.Context) (*grpc.ClientConn, error) {
+	c.roundMu.Lock()
+	if c.round == nil {
+		c.round, c.endRound = context.WithCancel(c.ctx)
+	}
+	round := c.round
+	c.roundMu.Unlock()
+	// A caller may time out while another stream is still opening the connection.
+	select {
+	case c.dialSlot <- struct{}{}:
+		defer func() { <-c.dialSlot }()
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	case <-round.Done():
+		return nil, net.ErrClosed
+	}
+	if round.Err() != nil {
+		return nil, net.ErrClosed
+	}
+	if conn := c.conn.Load(); conn != nil && conn.GetState() != connectivity.Shutdown {
 		return conn, nil
 	}
-	c.connAccess.Lock()
-	defer c.connAccess.Unlock()
-	conn = c.conn.Load()
-	if conn != nil && conn.GetState() != connectivity.Shutdown {
-		return conn, nil
-	}
+	dialCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(round, cancel)
+	defer stop()
+	defer cancel()
 	//nolint:staticcheck
-	conn, err := grpc.DialContext(c.ctx, c.serverAddr, c.dialOptions...)
+	conn, err := grpc.DialContext(dialCtx, c.serverAddr, c.dialOptions...)
 	if err != nil {
 		return nil, err
+	}
+	c.roundMu.Lock()
+	defer c.roundMu.Unlock()
+	if round.Err() != nil {
+		conn.Close()
+		return nil, net.ErrClosed
 	}
 	c.conn.Store(conn)
 	return conn, nil
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
-	clientConn, err := c.connect()
+	clientConn, err := c.connect(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +135,13 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) Close() error {
+	c.roundMu.Lock()
+	if c.round != nil {
+		c.endRound()
+		c.round = nil
+	}
 	conn := c.conn.Swap(nil)
+	c.roundMu.Unlock()
 	if conn != nil {
 		conn.Close()
 	}
