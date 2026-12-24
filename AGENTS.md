@@ -1,6 +1,6 @@
 # POKROV Core · main
 
-- Check Git status, worktree and scoped diff. Search the affected Go package, then its test. For unknown ownership use a matching [Layout](README.md#layout) row. Read only the needed section of [contracts](docs/architecture.md) or [release pins](docs/release.md). With sibling checkouts use `python ../VPN/scripts/context.py lifecycle`. Check the target repo’s AGENTS.md before crossing.
+- Check Git status, worktree and scoped diff. Search the affected Go package, then its test. For unknown ownership use a matching [Layout](README.md#layout) row. Read only the needed section of [contracts](docs/architecture.md) or [release pins](docs/release.md). With sibling checkouts use `python ../VPN/scripts/context.py lifecycle`. Use `--lsp references PATH:LINE:NAME` for typed references. Check the target repo’s AGENTS.md before crossing.
 - Thin Android/Apple and desktop adapters in `platform/`. Runtime lifecycle in `v2/hcore`, profiles in `v2/config`, embedded transports in `engine/sing-box`. POKROV-node owns servers. POKROV-app owns UI and acceptance against the manifest-selected library including overrides.
 - Queue only: `C:/Users/kiwun/Downloads/POKROV_RELEASE_2026-11.md`, ≤40 open lines, remove closed items. Leave the 2026-10-13 known problems and 2026-09-24 plan archives unread and untouched.
 
