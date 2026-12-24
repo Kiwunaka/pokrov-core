@@ -1,2 +1,22 @@
 # Local builds, benchmark copies and caches. Keep untracked work visible to Git.
 /build/
+
+# Search these explicitly with rg --no-ignore-dot PATTERN PATH.
+*.log
+*.log.*
+logs/
+__pycache__/
+.cache/
+/docs/archive/
+/docs/archives/
+*.lock
+go.sum
+*.pb.go
+*.min.js
+*.min.css
+*.min.js.gz
+*.bundle.js
+*.js.map
+*_generated_*.go
+*_generated_*.s
+/engine/sing-box/replace/tailscale/client/web/build/
