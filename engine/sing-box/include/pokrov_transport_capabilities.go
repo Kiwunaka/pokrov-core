@@ -32,7 +32,7 @@ func TransportCapabilities() string {
 	if pokrovTransportQUIC {
 		features = append(features, "singbox_hysteria2_v1")
 		if pokrovTransportRoom && pokrovTransportSlipstream {
-			features = append(features, "pokrov_room_hy2_v1")
+			features = append(features, "pokrov_room_hy2_v1", "pokrov_bitrix_board_hy2_v1")
 		}
 	}
 	if pokrovTransportNaiveH2 {

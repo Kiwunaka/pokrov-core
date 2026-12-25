@@ -30,6 +30,7 @@ import (
 var invitations = map[string]*regexp.Regexp{
 	"vk_teams":     regexp.MustCompile("^https://calls\\.myteam\\.mail\\.ru/join/[A-Za-z0-9_-]{20,256}$"),
 	"yandex_board": regexp.MustCompile("^https://boards\\.yandex\\.ru/whiteboard/\\?hash=[a-f0-9]{32}$"),
+	"bitrix_board": regexp.MustCompile(`^https://bitrix24public\.com/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.bitrix24\.ru/docs/pub/s/[a-f0-9]{32}/?$`),
 }
 
 type dialer struct {

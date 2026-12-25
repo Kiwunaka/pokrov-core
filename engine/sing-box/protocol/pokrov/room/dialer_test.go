@@ -36,4 +36,14 @@ func TestRoomRequiresBoundEndpointAndTLS(t *testing.T) {
 	if validProfile(opt) {
 		t.Fatal("accepted additional pipe input")
 	}
+	opt.PokrovRoom.Provider = "bitrix_board"
+	const boardPath = "/example.bitrix24.ru/docs/pub/s/11111111111111111111111111111111/"
+	opt.PokrovRoom.Invitation = "https://bitrix24public.com" + boardPath
+	if !validProfile(opt) {
+		t.Fatal("valid paired Bitrix Board rejected")
+	}
+	opt.PokrovRoom.Invitation = "https://bitrix24public.com.other.invalid" + boardPath
+	if validProfile(opt) {
+		t.Fatal("accepted another Bitrix Board origin")
+	}
 }
