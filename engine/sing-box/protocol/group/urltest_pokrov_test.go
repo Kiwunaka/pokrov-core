@@ -2,17 +2,24 @@ package group
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/interrupt"
+	boxTLS "github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/log"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
 )
 
 type selectionTestOutbound struct {
@@ -168,6 +175,120 @@ func TestURLTestPreferredDirectSurvivesFasterBridgeAndRecovers(t *testing.T) {
 	assertPublished(bridge.Tag())
 	history.StoreURLTestHistory(direct.Tag(), &adapter.URLTestHistory{Delay: 300})
 	assertSelected(direct.Tag())
+}
+
+type bridgeTestRoots struct {
+	adapter.CertificateStore
+	roots *x509.CertPool
+}
+
+func (s bridgeTestRoots) Pool() *x509.CertPool { return s.roots }
+
+type bridgeTestPath struct {
+	selectionTestOutbound
+	address string
+}
+
+func (o bridgeTestPath) Network() []string { return []string{"tcp", "udp"} }
+
+func (o bridgeTestPath) DialContext(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error) {
+	if dest.Fqdn != "api.pokrov.space" {
+		return nil, io.EOF
+	}
+	return (&net.Dialer{}).DialContext(ctx, network, o.address)
+}
+
+func TestURLTestBridgeReturnRequiresTransfer(t *testing.T) {
+	pair, err := boxTLS.GenerateKeyPair(nil, nil, nil, "api.pokrov.space")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var complete, changeNetwork atomic.Bool
+	g := &URLTestGroup{}
+	var payloads atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Pokrov-Egress-Probe", urltest.ProtectedProbeMarker)
+		if r.URL.Path == "/api/public/authenticated-egress-probe" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodGet || r.URL.Path != "/api/public/egress-probe-64k" {
+			t.Error("unexpected probe")
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		payloads.Add(1)
+		w.Header().Set("Content-Length", "65536")
+		if complete.Load() {
+			if changeNetwork.Swap(false) {
+				g.networkEpoch.Add(1)
+			}
+			_, _ = w.Write(make([]byte, urltest.ProtectedPayloadBytes))
+		} else {
+			_, _ = w.Write([]byte("truncated"))
+		}
+	}))
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{*pair}}
+	server.StartTLS()
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	ctx := service.ContextWith[adapter.CertificateStore](t.Context(), bridgeTestRoots{roots: roots})
+	direct := bridgeTestPath{selectionTestOutbound{tag: "direct-path", kind: "vless"}, server.Listener.Addr().String()}
+	bridge := bridgeTestPath{selectionTestOutbound{tag: "bridge-path", kind: "vless", hop: "via"}, direct.address}
+	g.ctx, g.logger, g.history = ctx, log.NewNOPFactory().Logger(), urltest.NewHistoryStorage()
+	g.outbounds, g.preferredTags = []adapter.Outbound{direct, bridge}, []string{bridge.Tag()}
+	g.link, g.interval, g.interruptGroup = urltest.ProtectedProbeURL, time.Minute, interrupt.NewGroup()
+	check := func(want bridgeTestPath, count int32) {
+		t.Helper()
+		g.CheckOutbounds(ctx, true)
+		published := g.selection.Load()
+		if published.tcp != want || published.udp != want || payloads.Load() != count {
+			t.Fatalf("TCP %s, UDP %s, payloads %d; expected %s and %d", published.tcp.Tag(), published.udp.Tag(), payloads.Load(), want.Tag(), count)
+		}
+	}
+	// The app started on its tested direct path after the preferred bridge failed.
+	check(direct, 1)
+	g.performUpdateCheck()
+	if next, _ := g.Select("tcp"); next != direct {
+		t.Fatal("short probe history bypassed the failed transfer")
+	}
+	complete.Store(true)
+	changeNetwork.Store(true)
+	check(direct, 2)
+	check(bridge, 3)
+	check(bridge, 3)
+	g.dialFailed(ctx, bridge.Tag(), io.EOF)
+	complete.Store(false)
+	check(direct, 4)
+	g.dialFailed(ctx, direct.Tag(), io.EOF)
+	if got := g.selection.Load(); got.tcp != bridge || got.udp != bridge {
+		t.Fatal("dead reserve prevented normal failover")
+	}
+}
+
+func TestURLTestBridgeReturnScope(t *testing.T) {
+	direct := selectionTestOutbound{tag: "direct-path", kind: "vless"}
+	bridge := selectionTestOutbound{tag: "bridge-path", kind: "vless", hop: "via"}
+	g := &URLTestGroup{
+		history: urltest.NewHistoryStorage(), preferredTags: []string{bridge.Tag()},
+		outbounds: []adapter.Outbound{bridge, direct},
+	}
+	for _, path := range g.outbounds {
+		g.history.StoreURLTestHistory(path.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: 10})
+	}
+	if next, _ := g.Select("tcp"); next != bridge {
+		t.Fatal("app-selected bridge lost its initial priority")
+	}
+	g.selection.Store(urlTestSelection{tcp: direct})
+	g.link = "https://example.test/"
+	if next, _ := g.Select("tcp"); next != bridge {
+		t.Fatal("overrode a third-party probe")
+	}
+	g.link = urltest.ProtectedReserveProbeURL
+	if next, _ := g.Select("tcp"); next != direct {
+		t.Fatal("owned reserve HEAD replaced a working direct path")
+	}
 }
 
 func TestURLTestPublishesSelectionDuringConcurrentReads(t *testing.T) {

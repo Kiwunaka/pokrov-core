@@ -25,6 +25,73 @@ type rankedMember struct {
 	delay     int
 }
 
+// An app that started on the direct VLESS exit puts it first but retains the
+// failed bridge as the preferred member. Shared HEAD history alone must not
+// displace that working path. Keep normal failover if the reserve itself fails.
+func (g *URLTestGroup) returningBridge(network string) adapter.Outbound {
+	if len(g.preferredTags) != 1 || len(g.outbounds) < 2 {
+		return nil
+	}
+	switch g.probeURL() {
+	case "", urltest.ProtectedProbeURL, urltest.ProtectedReserveProbeURL:
+	default:
+		return nil
+	}
+	selected := g.selection.Load()
+	current := selected.tcp
+	if network == "udp" {
+		current = selected.udp
+	}
+	if current == nil {
+		current = g.outbounds[0]
+	}
+	if current.Tag() == g.preferredTags[0] || current.Type() != C.TypeVLESS || !common.Contains(current.Network(), network) {
+		return nil
+	}
+	if h := g.history.LoadURLTestHistory(current.Tag()); h != nil && h.Delay == 65535 {
+		return nil
+	}
+	for _, path := range g.outbounds {
+		if path.Tag() != g.preferredTags[0] || path.Type() != C.TypeVLESS ||
+			!common.Contains(path.Network(), "tcp") || !common.Contains(path.Network(), network) {
+			continue
+		}
+		if hops := path.Dependencies(); len(hops) == 1 && hops[0] != "" {
+			return path
+		}
+	}
+	return nil
+}
+
+func (g *URLTestGroup) checkBridgeReturn(ctx context.Context, epoch uint64, result map[string]uint16) {
+	bridge := g.returningBridge("tcp")
+	if bridge == nil {
+		bridge = g.returningBridge("udp")
+	}
+	if bridge == nil {
+		return
+	}
+	if _, tested := result[bridge.Tag()]; !tested || epoch != g.networkEpoch.Load() || ctx.Err() != nil {
+		return
+	}
+	h := g.history.LoadURLTestHistory(bridge.Tag())
+	if h == nil || h.Delay == 65535 {
+		return
+	}
+	probe, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if _, err := urltest.ProtectedURLTest(probe, bridge, nil); err != nil {
+		return
+	}
+	// A dial failure, a different network or a newer probe invalidates this result.
+	g.updateAccess.Lock()
+	defer g.updateAccess.Unlock()
+	if epoch == g.networkEpoch.Load() && probe.Err() == nil && g.ctx.Err() == nil &&
+		g.history.LoadURLTestHistory(bridge.Tag()) == h {
+		g.updateSelectionLocked(bridge.Tag())
+	}
+}
+
 // Limit active probes only for flat POKROV groups. Never test direct or
 // nested routes against the private tunnel proof endpoint.
 func (g *URLTestGroup) rankedMembers() []rankedMember {

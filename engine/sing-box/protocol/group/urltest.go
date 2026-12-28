@@ -396,11 +396,19 @@ func (g *URLTestGroup) freshHistory(tag string) *adapter.URLTestHistory {
 }
 
 func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
+	return g.selectOutbound(network, "")
+}
+
+func (g *URLTestGroup) selectOutbound(network, verifiedBridge string) (adapter.Outbound, bool) {
 	var minDelay uint16
 	var minOutbound adapter.Outbound
+	withheld := g.returningBridge(network)
+	if withheld != nil && withheld.Tag() == verifiedBridge {
+		withheld = nil
+	}
 	preferredAvailable := false
 	for _, detour := range g.outbounds {
-		if !common.Contains(g.preferredTags, detour.Tag()) || !common.Contains(detour.Network(), network) {
+		if withheld != nil || !common.Contains(g.preferredTags, detour.Tag()) || !common.Contains(detour.Network(), network) {
 			continue
 		}
 		if history := g.freshHistory(RealTag(g.outbound, detour)); history != nil && history.Delay != 65535 {
@@ -427,7 +435,7 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 		minDelay = 0
 	}
 	for _, detour := range g.outbounds {
-		if !common.Contains(detour.Network(), network) {
+		if (withheld != nil && detour.Tag() == withheld.Tag()) || !common.Contains(detour.Network(), network) {
 			continue
 		}
 		if preferredAvailable && !common.Contains(g.preferredTags, detour.Tag()) {
@@ -507,9 +515,11 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 		}
 	}()
 	force = g.refresh.Swap(false) || force
+	epoch := g.networkEpoch.Load()
 	members := g.probeMembers(force)
 	result := URLTestOutbounds(ctx, g.outbound, g.history, g.logger, members, g.probeURL(), g.interval, force)
 	g.performUpdateCheck()
+	g.checkBridgeReturn(ctx, epoch, result)
 	return result, nil
 }
 
@@ -622,14 +632,18 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 func (g *URLTestGroup) performUpdateCheck() {
 	g.updateAccess.Lock()
 	defer g.updateAccess.Unlock()
+	g.updateSelectionLocked("")
+}
+
+func (g *URLTestGroup) updateSelectionLocked(verifiedBridge string) {
 	selected := g.selection.Load()
 	var changed, interruptExisting bool
-	if outbound, exists := g.Select(N.NetworkTCP); outbound != nil && (selected.tcp == nil || (exists && outbound != selected.tcp)) {
+	if outbound, exists := g.selectOutbound(N.NetworkTCP, verifiedBridge); outbound != nil && (selected.tcp == nil || (exists && outbound != selected.tcp)) {
 		changed = true
 		interruptExisting = selected.tcp != nil
 		selected.tcp = outbound
 	}
-	if outbound, exists := g.Select(N.NetworkUDP); outbound != nil && (selected.udp == nil || (exists && outbound != selected.udp)) {
+	if outbound, exists := g.selectOutbound(N.NetworkUDP, verifiedBridge); outbound != nil && (selected.udp == nil || (exists && outbound != selected.udp)) {
 		changed = true
 		interruptExisting = interruptExisting || selected.udp != nil
 		selected.udp = outbound
