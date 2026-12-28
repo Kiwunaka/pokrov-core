@@ -218,14 +218,14 @@ func (g *youtubeOutbound) ListenPacket(ctx context.Context, dest M.Socksaddr) (n
 // Observe byte counts only. A completed handshake followed by an idle browser
 // does not start a playback deadline.
 type youtubeFlow struct {
-	mu                                sync.Mutex
-	owner                             *youtubeOutbound
-	generation                        uint64
-	stopSocket                        func() error
-	pending                           time.Time
-	started, retried, handshake, done bool
-	received                          int
-	timer                             *time.Timer
+	mu                       sync.Mutex
+	owner                    *youtubeOutbound
+	generation               uint64
+	stopSocket               func() error
+	pending                  time.Time
+	started, handshake, done bool
+	received                 int
+	timer                    *time.Timer
 }
 
 func (f *youtubeFlow) wrote(n int) {
@@ -239,10 +239,12 @@ func (f *youtubeFlow) wrote(n int) {
 	}
 	now := time.Now()
 	if f.timer != nil {
-		if now.Sub(f.pending) >= time.Second {
-			f.retried = true
+		// Keep the deadline for bursts and unanswered retries. A later
+		// request after a small response gets its own full stall window.
+		if f.received == 0 || now.Sub(f.pending) < time.Second {
+			return
 		}
-		return
+		f.timer.Stop()
 	}
 	if !f.started {
 		f.started = true
@@ -250,14 +252,13 @@ func (f *youtubeFlow) wrote(n int) {
 	}
 	f.pending = now
 	f.received = 0
-	f.retried = false
 	f.timer = time.AfterFunc(f.owner.stall, func() {
 		f.mu.Lock()
 		if f.done || f.pending != now {
 			f.mu.Unlock()
 			return
 		}
-		if f.received > 0 && !f.retried {
+		if f.received > 0 {
 			// A small, completed response followed by silence can be a paused player.
 			f.timer = nil
 			f.pending = time.Time{}

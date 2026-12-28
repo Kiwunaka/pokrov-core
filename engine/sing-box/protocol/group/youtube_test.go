@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -104,6 +105,42 @@ func TestYouTubeCompletedSmallResponseCanStayIdle(t *testing.T) {
 	if _, gen := g.current(); gen != 0 {
 		t.Fatal("pause changed the media route")
 	}
+}
+
+func TestYouTubeRequestsAfterSmallResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &youtubeOutbound{paths: make([]adapter.Outbound, 2), stall: 12 * time.Second}
+		closed := false
+		f := youtubeFlow{owner: g, stopSocket: func() error { closed = true; return nil }}
+		f.wrote(256)
+		f.read(3000, nil)
+		f.wrote(256)
+		f.read(1600, nil)
+		time.Sleep(2 * time.Second)
+		f.wrote(256)
+		f.read(1600, nil)
+		time.Sleep(g.stall + time.Second)
+		synctest.Wait()
+		if _, gen := g.current(); closed || gen != 0 {
+			t.Fatal("two completed responses interrupted the paused player")
+		}
+
+		f.wrote(256)
+		f.read(1600, nil)
+		time.Sleep(2 * time.Second)
+		f.wrote(256)
+		time.Sleep(g.stall - time.Second)
+		f.wrote(256)
+		synctest.Wait()
+		if closed {
+			t.Fatal("new request inherited the previous response deadline")
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if _, gen := g.current(); !closed || gen != 1 {
+			t.Fatal("unanswered retry hid a stalled media request")
+		}
+	})
 }
 
 func TestYouTubeClassifiesMediaConnectionEnd(t *testing.T) {
