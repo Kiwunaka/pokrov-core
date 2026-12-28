@@ -7,6 +7,7 @@
 ## Checks and boundaries
 
 - Run focused tests with matching client tags, `scripts/test.ps1` before release commits. Build affected artifacts and check ABI changes. Keep desktop C ABI small, caller-owned and major-compatible. Review FFI ownership, shutdown order, resolver and VPN lifecycle carefully.
+- For a runtime fix, identify the caller-visible symptom and verify it through the affected adapter. If the change crosses the Core/client boundary, distinguish a passing Go test from acceptance by the consuming host. State which boundary you actually checked.
 - Keep configs owner-only where supported. Never expose or commit secrets, connection material, generated configs, WARP registrations or provider payloads. Preserve encrypted DNS, TLS and REALITY verification.
 - Work only on POKROV-owned repos, devices and servers. Owner approval for deploys, publication, discarding work or rewriting shared history. Preserve unrelated work. Deliver on main, merge and remove short branches after checks. Never force-push main. No paid features or Actions/PR/signature/LFS gates.
 - Keep licenses. Import reference fixes individually with issue or commit in Git history. Release via VERSION, config/release.json, tag and GitHub Release libraries. No build outputs in Git. Keep acceptance logs in Git history.
