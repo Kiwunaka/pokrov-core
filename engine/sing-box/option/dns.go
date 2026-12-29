@@ -141,6 +141,15 @@ func (o *DNSServerOptions) UnmarshalJSONContext(ctx context.Context, content []b
 	if err != nil {
 		return err
 	}
+	// HTTPS, HTTP/3 and QUIC share the TLS option struct.
+	if o.Type != C.DNSTypeTLS {
+		if tlsOptions, ok := options.(*RemoteTLSDNSServerOptions); ok && tlsOptions.PokrovQuad9Fallback {
+			return E.New("pokrov_quad9_fallback requires DNS over TLS")
+		}
+		if httpsOptions, ok := options.(*RemoteHTTPSDNSServerOptions); ok && httpsOptions.PokrovQuad9Fallback {
+			return E.New("pokrov_quad9_fallback requires DNS over TLS")
+		}
+	}
 	o.Options = options
 	return nil
 }
@@ -199,6 +208,7 @@ type RemoteDNSServerOptions struct {
 type RemoteTLSDNSServerOptions struct {
 	RemoteDNSServerOptions
 	OutboundTLSOptionsContainer
+	PokrovQuad9Fallback bool `json:"pokrov_quad9_fallback,omitempty"`
 }
 
 type RemoteHTTPSDNSServerOptions struct {
