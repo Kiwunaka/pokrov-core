@@ -159,7 +159,7 @@ func TestProtectedStartupRetainsDeadlineStage(t *testing.T) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}}
-		_, err := protectedURLTestAt(ctx, dialer, target, &stage, ctx)
+		_, err := protectedURLTestAt(ctx, dialer, target, stage.Store, ctx)
 		if !errors.Is(err, context.DeadlineExceeded) || stage.Load() != uint32(ProbeStageConnect)+1 {
 			t.Fatalf("dial timeout lost its stage: stage=%d err=%v", stage.Load(), err)
 		}
@@ -173,7 +173,7 @@ func TestProtectedStartupRetainsDeadlineStage(t *testing.T) {
 			go func() { _, _ = io.Copy(io.Discard, server); _ = server.Close() }()
 			return client, nil
 		}}
-		_, err := protectedURLTestAt(ctx, dialer, target, &stage, ctx)
+		_, err := protectedURLTestAt(ctx, dialer, target, stage.Store, ctx)
 		if !errors.Is(err, context.DeadlineExceeded) || stage.Load() != uint32(ProbeStageTLS)+1 {
 			t.Fatalf("TLS timeout lost its stage: stage=%d err=%v", stage.Load(), err)
 		}
@@ -204,7 +204,7 @@ func TestProtectedStartupRetainsDeadlineStage(t *testing.T) {
 		}}
 		blocked := target
 		blocked.ProbeURL = "https://example.com/hang"
-		_, err := protectedURLTestAt(ctx, dialer, blocked, &stage, ctx)
+		_, err := protectedURLTestAt(ctx, dialer, blocked, stage.Store, ctx)
 		if ctx.Err() != context.DeadlineExceeded || err == nil || stage.Load() != uint32(ProbeStageResponse)+1 {
 			t.Fatalf("HTTP timeout lost its stage: stage=%d err=%v", stage.Load(), err)
 		}
@@ -222,7 +222,7 @@ func TestProtectedStartupRetainsDeadlineStage(t *testing.T) {
 			return &delayedProbeCloseConn{Conn: conn, started: started, release: release}, nil
 		}}
 		done := make(chan error, 1)
-		go func() { _, err := protectedURLTestAt(ctx, dialer, target, &stage, ctx); done <- err }()
+		go func() { _, err := protectedURLTestAt(ctx, dialer, target, stage.Store, ctx); done <- err }()
 		select {
 		case <-started:
 		case <-ctx.Done():
@@ -241,6 +241,54 @@ func TestProtectedStartupRetainsDeadlineStage(t *testing.T) {
 			t.Fatalf("verified response failed before cleanup: %v", err)
 		}
 	})
+}
+
+func TestOwnedProbeQuorum(t *testing.T) {
+	hosts := make(map[string]bool)
+	for _, target := range ownedTargets {
+		hosts[target.Host] = true
+	}
+	if len(hosts) != 3 {
+		t.Fatal("expected three distinct origins")
+	}
+	for mask := 0; mask < 8; mask++ {
+		var votes atomic.Int32
+		_, err := ProbeOwnedTargets(context.Background(), func(_ context.Context, i int, _ OwnedProbeTarget) error {
+			votes.Add(1)
+			if mask&(1<<i) == 0 {
+				return io.EOF
+			}
+			return nil
+		})
+		want := mask == 3 || mask == 5 || mask == 6 || mask == 7
+		if (err == nil) != want || votes.Load() != 3 {
+			t.Fatalf("mask %03b: wrong vote: %v", mask, err)
+		}
+	}
+	for slow := range ownedTargets {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		var joined atomic.Bool
+		index, err := ProbeOwnedTargets(ctx, func(attempt context.Context, i int, _ OwnedProbeTarget) error {
+			if i != slow {
+				return nil
+			}
+			<-attempt.Done()
+			joined.Store(true)
+			return attempt.Err()
+		})
+		if err != nil || ctx.Err() != nil || index == slow || !joined.Load() {
+			t.Errorf("stalled peer %d delayed or escaped quorum", slow)
+		}
+		cancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ProbeOwnedTargets(ctx, func(context.Context, int, OwnedProbeTarget) error {
+		t.Error("cancelled caller started a probe")
+		return nil
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatal("caller cancellation lost")
+	}
 }
 
 func TestResolveURLTestLinkUsesOwnedProbeByDefault(t *testing.T) {
@@ -308,7 +356,7 @@ func TestProtectedStartupSessionReads64KAndRetainsResponseFailures(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"api.pokrov.space", "birch.portal-privacy.online"},
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"api.pokrov.space", "birch.portal-privacy.online", protectedThirdProbeHost},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
@@ -333,7 +381,7 @@ func TestProtectedStartupSessionReads64KAndRetainsResponseFailures(t *testing.T)
 				if strings.HasPrefix(mode, "light") {
 					method = http.MethodHead
 				}
-				if r.Method != method || (r.Host != "api.pokrov.space" && r.Host != "birch.portal-privacy.online") {
+				if r.Method != method || (r.Host != "api.pokrov.space" && r.Host != "birch.portal-privacy.online" && r.Host != protectedThirdProbeHost) {
 					t.Error("startup did not issue its owned GET")
 				}
 				if mode == "lightReserve" && r.Host == "api.pokrov.space" {
@@ -382,7 +430,7 @@ func TestProtectedStartupSessionReads64KAndRetainsResponseFailures(t *testing.T)
 			ctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			dialer := ownedProbeDialer{dial: func(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
-				if (strings.HasPrefix(mode, "reserve") || mode == "lightReserveMissingMarker") && destination.Fqdn == "api.pokrov.space" {
+				if strings.HasPrefix(mode, "reserve") && destination.Fqdn == "api.pokrov.space" {
 					if mode == "reserveFull" {
 						<-ctx.Done()
 						return nil, ctx.Err()
@@ -407,7 +455,8 @@ func TestProtectedStartupSessionReads64KAndRetainsResponseFailures(t *testing.T)
 			if eofMode || mode == "stall16k" {
 				var bodyKind string
 				var detail HTTP64KDiagnostic
-				err = ProbeOwnedTargets(ctx, func(ctx context.Context, target OwnedProbeTarget) error {
+				// Exercise one complete exchange independently of the parallel vote.
+				err = func(target OwnedProbeTarget) error {
 					conn, err := dialer.DialContext(ctx, "tcp", M.ParseSocksaddr(target.Host+":443"))
 					if err != nil {
 						return err
@@ -428,7 +477,7 @@ func TestProtectedStartupSessionReads64KAndRetainsResponseFailures(t *testing.T)
 						return &ProbeError{Stage: ProbeStageResponse, Err: err}
 					}
 					return err
-				})
+				}(ownedTargets[1])
 				if mode == "stall16k" {
 					if bodyKind != "data_stalled" || detail.Failure != "" || detail.Observation == nil ||
 						detail.Observation.Target != "owned_reserve" || detail.Observation.Status != http.StatusOK ||
@@ -449,18 +498,20 @@ func TestProtectedStartupSessionReads64KAndRetainsResponseFailures(t *testing.T)
 			} else {
 				delay, err = probe(ctx, dialer)
 			}
-			wantSessions, wantRequests := int32(1), int32(2)
-			if mode == "short16k" || mode == "stall16k" {
-				wantSessions, wantRequests = 2, 4
+			// The third TLS session may be cancelled before sending either GET.
+			minSessions, maxSessions := int32(2), int32(3)
+			requestsPerSession := int32(2)
+			if strings.HasPrefix(mode, "light") {
+				requestsPerSession = 1
 			}
-			switch mode {
-			case "lightReserve":
-				wantSessions, wantRequests = 2, 2
-			case "lightReserveMissingMarker":
-				wantRequests = 1
+			if eofMode || mode == "stall16k" {
+				minSessions, maxSessions = 1, 1
 			}
-			if sessions.Load() != wantSessions || requests.Load() != wantRequests {
-				t.Fatal("GETs did not share one TLS session")
+			if strings.HasPrefix(mode, "reserve") {
+				maxSessions = 2
+			}
+			if sessions.Load() < minSessions || sessions.Load() > maxSessions || requests.Load() < minSessions*requestsPerSession || requests.Load() > sessions.Load()*requestsPerSession {
+				t.Fatalf("unexpected TLS sessions=%d requests=%d", sessions.Load(), requests.Load())
 			}
 			if eofMode {
 				return

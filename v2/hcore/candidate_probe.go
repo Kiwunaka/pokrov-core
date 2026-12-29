@@ -235,19 +235,14 @@ func probeCandidate(baseContext context.Context, config, id string, timeout time
 		return
 	}
 	awg, _ = selected.(interface{ AWGProbeSnapshot() map[string]any })
-	probeDial := func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-		reportStage("proxy_dial")
-		conn, err := selected.DialContext(ctx, network, destination)
-		if err == nil {
-			reportStage("egress_check")
-		}
-		return conn, err
-	}
 	var http64kDiagnostic urltest.HTTP64KDiagnostic
 	var probeError CandidateProbeError
-	result.FailureKind = candidateHTTPProbe(ctx, started, probeDial, reportStage, &http64kDiagnostic, &probeError)
+	result.FailureKind = candidateHTTPProbe(ctx, started, selected.DialContext, reportStage, &http64kDiagnostic, &probeError)
 	if probeError.Cause != "" {
 		result.ProbeError = &probeError
+		// The final stage notification selected this worker after its peers
+		// stopped. Retain the actual start of the failed operation.
+		result.StageStartedMS = probeError.StageStartedMS
 	}
 	result.HTTP64KFailure = http64kDiagnostic.Failure
 	result.HTTP64KObservation = http64kDiagnostic.Observation
@@ -429,33 +424,73 @@ func candidateProtectedLeaf(tag string, lookup func(string) (adapter.Outbound, b
 }
 
 func candidateHTTPProbe(ctx context.Context, started time.Time, dial func(context.Context, string, M.Socksaddr) (net.Conn, error), reportStage func(string), detail *urltest.HTTP64KDiagnostic, failure *CandidateProbeError) string {
-	var kind string
-	_ = urltest.ProbeOwnedTargets(ctx, func(ctx context.Context, target urltest.OwnedProbeTarget) error {
-		var current urltest.ProbeFailure
-		stageStarted := time.Since(started).Milliseconds()
-		kind = candidateProbeAt(ctx, dial, candidateProbeTarget{target.Host, target.ProbeURL, target.PayloadURL}, func(stage string) {
+	type observation struct {
+		kind, stage string
+		failure     urltest.ProbeFailure
+		detail      urltest.HTTP64KDiagnostic
+	}
+	var attempts [urltest.OwnedTargetCount]observation
+	var progress sync.Mutex
+	index, err := urltest.ProbeOwnedTargets(ctx, func(attempt context.Context, i int, target urltest.OwnedProbeTarget) error {
+		result := &attempts[i]
+		var stageStarted int64
+		report := func(stage string) {
+			progress.Lock()
+			defer progress.Unlock()
 			stageStarted = time.Since(started).Milliseconds()
-			reportStage(stage)
-		}, detail, &current)
-		if kind == "" {
-			*failure = CandidateProbeError{}
+			result.stage = stage
+			if attempt.Err() == nil {
+				reportStage(stage)
+			}
+		}
+		report("proxy_dial")
+		probeDial := func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+			conn, err := dial(ctx, network, destination)
+			if err == nil {
+				report("egress_check")
+			}
+			return conn, err
+		}
+		result.kind = candidateProbeAt(attempt, probeDial, candidateProbeTarget{target.Host, target.ProbeURL, target.PayloadURL}, report, &result.detail, &result.failure)
+		if result.kind == "" {
 			return nil
 		}
-		// Snapshot this target before the reserve resets its own IO diagnostic.
-		current.StageStartedMS = stageStarted
-		current.DurationMS = time.Since(started).Milliseconds()
-		var primary *urltest.ProbeFailure
-		if failure.Target == "owned_api" && failure.Cause != "" {
-			copied := failure.ProbeFailure
-			primary = &copied
-		}
-		*failure = CandidateProbeError{ProbeFailure: current, PrimaryError: primary}
-		return errors.New(kind)
+		result.failure.StageStartedMS = stageStarted
+		result.failure.DurationMS = time.Since(started).Milliseconds()
+		return errors.New(result.kind)
 	})
-	if kind != "" && (failure.Cause == "invalid_response" || failure.PrimaryError != nil && failure.PrimaryError.Cause == "invalid_response") {
-		return "unavailable"
+	*failure = CandidateProbeError{}
+	if index < 0 {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "timeout"
+		}
+		return "cancelled"
 	}
-	return kind
+	result := &attempts[index]
+	reportStage(result.stage)
+	if detail != nil {
+		*detail = result.detail
+		// Only an authenticated response may opt in to the separate UDP test.
+		for _, attempt := range attempts {
+			if attempt.kind == "" && attempt.detail.UDPProbeEnabled {
+				detail.UDPProbeEnabled = true
+			}
+		}
+	}
+	if err == nil {
+		return ""
+	}
+	*failure = CandidateProbeError{ProbeFailure: result.failure}
+	primary := attempts[0].failure
+	if index != 0 && primary.Cause != "" && (primary.Context == "active" || ctx.Err() != nil) {
+		failure.PrimaryError = &primary
+	}
+	for _, attempt := range attempts {
+		if attempt.failure.Cause == "invalid_response" {
+			return "unavailable"
+		}
+	}
+	return result.kind
 }
 
 func candidateProbeAt(ctx context.Context, dial func(context.Context, string, M.Socksaddr) (net.Conn, error), target candidateProbeTarget, reportStage func(string), detail *urltest.HTTP64KDiagnostic, failure ...*urltest.ProbeFailure) string {

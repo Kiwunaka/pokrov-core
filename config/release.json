@@ -1,6 +1,6 @@
 {
   "name": "POKROV Core",
-  "version": "1.2.27",
+  "version": "1.2.28",
   "state": "PRE_CANDIDATE_LOCAL",
   "candidate_created": false,
   "go_toolchain": "go1.26.10",

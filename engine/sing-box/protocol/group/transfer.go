@@ -32,9 +32,7 @@ func (g *URLTestGroup) returningBridge(network string) adapter.Outbound {
 	if len(g.preferredTags) != 1 || len(g.outbounds) < 2 {
 		return nil
 	}
-	switch g.probeURL() {
-	case "", urltest.ProtectedProbeURL, urltest.ProtectedReserveProbeURL:
-	default:
+	if !urltest.IsOwnedProbe(g.probeURL()) {
 		return nil
 	}
 	selected := g.selection.Load()

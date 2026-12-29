@@ -53,7 +53,7 @@ func probeURLChanges(before, after option.Options) map[string]string {
 	before.RawMessage, after.RawMessage = nil, nil
 	changes := make(map[string]string)
 	owned := func(s string) bool {
-		return s == "" || s == urltest.ProtectedProbeURL || s == urltest.ProtectedReserveProbeURL
+		return urltest.IsOwnedProbe(s)
 	}
 	before.Outbounds = slices.Clone(before.Outbounds)
 	for n, out := range before.Outbounds {

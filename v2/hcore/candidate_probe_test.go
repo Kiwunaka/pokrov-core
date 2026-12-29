@@ -64,7 +64,7 @@ func candidateProbeFixture(t *testing.T, closeOutbound func(), failHTTP bool) (c
 	}
 	certificate := &x509.Certificate{SerialNumber: big.NewInt(1),
 		Subject:   pkix.Name{CommonName: "candidate probe fixture"},
-		DNSNames:  []string{"api.pokrov.space", "birch.portal-privacy.online"},
+		DNSNames:  []string{"api.pokrov.space", "birch.portal-privacy.online", "sequoia.portal-privacy.online"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, certificate, certificate, &key.PublicKey, key)
@@ -180,8 +180,8 @@ func TestCandidateProbeReportsResponderUnavailable(t *testing.T) {
 		t.Fatalf("unexpected verdict for HTTP responder failure: %+v", result)
 	}
 	reserve := result.ProbeError
-	if reserve.Target != "owned_reserve" || reserve.Status != http.StatusServiceUnavailable ||
-		reserve.PrimaryError == nil || reserve.PrimaryError.Status != http.StatusServiceUnavailable {
+	if (reserve.Target != "owned_reserve" && reserve.Target != "owned_api") || reserve.Status != http.StatusServiceUnavailable ||
+		(reserve.PrimaryError != nil && reserve.PrimaryError.Status != http.StatusServiceUnavailable) {
 		t.Fatal("the unavailable verdict lost the observed responder failures")
 	}
 }
@@ -190,13 +190,15 @@ func TestCandidateProbeRetainsPrimaryBeforeReserveCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var failure CandidateProbeError
-	calls := 0
-	kind := candidateHTTPProbe(ctx, time.Now(), func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
-		calls++
-		time.Sleep(5 * time.Millisecond)
-		if calls == 1 {
+	primaryDone := make(chan struct{})
+	kind := candidateHTTPProbe(ctx, time.Now(), func(ctx context.Context, _ string, addr M.Socksaddr) (net.Conn, error) {
+		if addr.Fqdn == "api.pokrov.space" {
+			time.Sleep(5 * time.Millisecond)
+			close(primaryDone)
 			return nil, io.EOF
 		}
+		<-primaryDone
+		time.Sleep(10 * time.Millisecond)
 		cancel()
 		return nil, ctx.Err()
 	}, func(string) {}, nil, &failure)
@@ -207,7 +209,7 @@ func TestCandidateProbeRetainsPrimaryBeforeReserveCancellation(t *testing.T) {
 	}
 	detail := wire["probe_error"].(map[string]any)
 	primary, ok := detail["primary_error"].(map[string]any)
-	if !ok || calls != 2 || primary["cause"] != "eof" || primary["target"] != "owned_api" ||
+	if !ok || primary["cause"] != "eof" || primary["target"] != "owned_api" ||
 		detail["cause"] != "cancelled" || detail["target"] != "owned_reserve" {
 		t.Fatalf("reserve cancellation replaced primary diagnostic: %v", detail)
 	}

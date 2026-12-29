@@ -192,7 +192,13 @@ type bridgeTestPath struct {
 func (o bridgeTestPath) Network() []string { return []string{"tcp", "udp"} }
 
 func (o bridgeTestPath) DialContext(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error) {
-	if dest.Fqdn != "api.pokrov.space" {
+	if dest.Fqdn == "sequoia.portal-privacy.online" {
+		// Hold this vote open so both the complete and truncated fixtures
+		// require two distinct transfers to decide the result.
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if dest.Fqdn != "api.pokrov.space" && dest.Fqdn != "birch.portal-privacy.online" {
 		return nil, io.EOF
 	}
 	return (&net.Dialer{}).DialContext(ctx, network, o.address)
@@ -203,16 +209,24 @@ func TestURLTestBridgeReturnRequiresTransfer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	other, err := boxTLS.GenerateKeyPair(nil, nil, nil, "birch.portal-privacy.online")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(other.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	var complete, changeNetwork atomic.Bool
 	g := &URLTestGroup{}
 	var payloads atomic.Int32
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Pokrov-Egress-Probe", urltest.ProtectedProbeMarker)
-		if r.URL.Path == "/api/public/authenticated-egress-probe" {
+		if r.URL.Path == "/api/public/authenticated-egress-probe" || r.URL.Path == "/.well-known/pokrov/egress-probe" {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if r.Method != http.MethodGet || r.URL.Path != "/api/public/egress-probe-64k" {
+		if r.Method != http.MethodGet || (r.URL.Path != "/api/public/egress-probe-64k" && r.URL.Path != "/.well-known/pokrov/egress-probe-64k.bin") {
 			t.Error("unexpected probe")
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -228,11 +242,12 @@ func TestURLTestBridgeReturnRequiresTransfer(t *testing.T) {
 			_, _ = w.Write([]byte("truncated"))
 		}
 	}))
-	server.TLS = &tls.Config{Certificates: []tls.Certificate{*pair}}
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{*pair, *other}}
 	server.StartTLS()
 	defer server.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(server.Certificate())
+	roots.AddCert(cert)
 	ctx := service.ContextWith[adapter.CertificateStore](t.Context(), bridgeTestRoots{roots: roots})
 	direct := bridgeTestPath{selectionTestOutbound{tag: "direct-path", kind: "vless"}, server.Listener.Addr().String()}
 	bridge := bridgeTestPath{selectionTestOutbound{tag: "bridge-path", kind: "vless", hop: "via"}, direct.address}
@@ -243,8 +258,8 @@ func TestURLTestBridgeReturnRequiresTransfer(t *testing.T) {
 		t.Helper()
 		g.CheckOutbounds(ctx, true)
 		published := g.selection.Load()
-		if published.tcp != want || published.udp != want || payloads.Load() != count {
-			t.Fatalf("TCP %s, UDP %s, payloads %d; expected %s and %d", published.tcp.Tag(), published.udp.Tag(), payloads.Load(), want.Tag(), count)
+		if published.tcp != want || published.udp != want || payloads.Load() != count*2 {
+			t.Fatalf("TCP %s, UDP %s, payloads %d; expected %s and %d", published.tcp.Tag(), published.udp.Tag(), payloads.Load(), want.Tag(), count*2)
 		}
 	}
 	// The app started on its tested direct path after the preferred bridge failed.

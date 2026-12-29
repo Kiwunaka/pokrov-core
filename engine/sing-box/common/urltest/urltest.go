@@ -188,6 +188,13 @@ func (s *HistoryStorage) Close() error {
 }
 
 func URLTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err error) {
+	if IsOwnedProbe(link) {
+		return OwnedURLTest(ctx, detour)
+	}
+	return singleURLTest(ctx, link, detour)
+}
+
+func singleURLTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err error) {
 	// The deadline and the stage observation must share one boundary. A caller
 	// racing this result with ctx.Done() would discard the TLS/response stage.
 	var stage atomic.Uint32
@@ -221,7 +228,7 @@ func urlTest(ctx context.Context, link string, detour N.Dialer, stage *atomic.Ui
 		return
 	}
 	link = resolveURLTestLink(link)
-	ownedEgressProbe := link == defaultURLTestLink || link == ProtectedReserveProbeURL
+	ownedEgressProbe := IsOwnedProbe(link)
 	linkURL, err := url.Parse(link)
 	if err != nil {
 		return

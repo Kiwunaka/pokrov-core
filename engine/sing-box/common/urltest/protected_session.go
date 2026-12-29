@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -25,6 +26,9 @@ const (
 	protectedReserveProbeHost  = "birch.portal-privacy.online"
 	ProtectedReserveProbeURL   = "https://" + protectedReserveProbeHost + "/.well-known/pokrov/egress-probe"
 	ProtectedReservePayloadURL = "https://" + protectedReserveProbeHost + "/.well-known/pokrov/egress-probe-64k.bin"
+	protectedThirdProbeHost    = "sequoia.portal-privacy.online"
+	ProtectedThirdProbeURL     = "https://" + protectedThirdProbeHost + "/.well-known/pokrov/egress-probe"
+	ProtectedThirdPayloadURL   = "https://" + protectedThirdProbeHost + "/.well-known/pokrov/egress-probe-64k.bin"
 	ProtectedProbeMarker       = "pokrov-authenticated-egress-v1"
 	ProtectedPayloadBytes      = 64 * 1024
 )
@@ -60,13 +64,13 @@ func (d *ProbeFailure) Capture(ctx context.Context, operation, endpoint string, 
 	switch endpoint {
 	case ProtectedProbeURL, ProtectedPayloadURL:
 		d.Target = "owned_api"
-	case ProtectedReserveProbeURL, ProtectedReservePayloadURL:
+	case ProtectedReserveProbeURL, ProtectedReservePayloadURL, ProtectedThirdProbeURL, ProtectedThirdPayloadURL:
 		d.Target = "owned_reserve"
 	}
 	switch endpoint {
-	case ProtectedProbeURL, ProtectedReserveProbeURL:
+	case ProtectedProbeURL, ProtectedReserveProbeURL, ProtectedThirdProbeURL:
 		d.Request = "egress_204"
-	case ProtectedPayloadURL, ProtectedReservePayloadURL:
+	case ProtectedPayloadURL, ProtectedReservePayloadURL, ProtectedThirdPayloadURL:
 		d.Request = "egress_64k"
 	}
 	var networkError net.Error
@@ -118,71 +122,119 @@ type HTTP64KDiagnostic struct {
 	ProbeError      *ProbeFailure
 }
 
-// ProbeOwnedTargets retains the candidate probe's primary/reserve policy inside
-// the caller's deadline. A cancelled caller never opens the reserve session.
-func ProbeOwnedTargets(ctx context.Context, probe func(context.Context, OwnedProbeTarget) error) error {
-	primaryCtx := ctx
-	cancel := func() {}
-	if deadline, ok := ctx.Deadline(); ok {
-		primaryCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)*3/4)
+var ownedTargets = [...]OwnedProbeTarget{
+	{"api.pokrov.space", ProtectedProbeURL, ProtectedPayloadURL},
+	{protectedReserveProbeHost, ProtectedReserveProbeURL, ProtectedReservePayloadURL},
+	{protectedThirdProbeHost, ProtectedThirdProbeURL, ProtectedThirdPayloadURL},
+}
+
+const OwnedTargetCount = len(ownedTargets)
+
+func IsOwnedProbe(link string) bool {
+	return link == "" || link == ProtectedProbeURL || link == ProtectedReserveProbeURL || link == ProtectedThirdProbeURL
+}
+
+// ProbeOwnedTargets gives three independent origins the same deadline. A second
+// success or failure decides the result. Join cancelled workers before releasing
+// the caller's outbound, diagnostic slots and native callbacks.
+func ProbeOwnedTargets(ctx context.Context, probe func(context.Context, int, OwnedProbeTarget) error) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return -1, err
 	}
-	primaryErr := probe(primaryCtx, OwnedProbeTarget{"api.pokrov.space", ProtectedProbeURL, ProtectedPayloadURL})
-	cancel()
-	if ctx.Err() != nil {
-		if primaryErr != nil {
-			return primaryErr
+	attempts, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		index int
+		err   error
+	}
+	done := make(chan result, OwnedTargetCount)
+	for i, target := range ownedTargets {
+		go func() { done <- result{i, probe(attempts, i, target)} }()
+	}
+	var successes, failures int
+	var verdict error
+	winner := -1
+	invalid := false
+	for range ownedTargets {
+		r := <-done
+		if winner >= 0 {
+			continue
 		}
-		return ctx.Err()
+		if r.err == nil {
+			successes++
+			if successes < 2 {
+				continue
+			}
+		} else {
+			failures++
+			invalid = invalid || errors.Is(r.err, errOwnedProbeResponseInvalid)
+			if failures < 2 {
+				continue
+			}
+			verdict = r.err
+			if invalid && ctx.Err() == nil {
+				verdict = errOwnedProbeUnavailable
+			}
+		}
+		winner = r.index
+		cancel()
 	}
-	if primaryErr == nil {
-		return nil
+	if verdict == nil && ctx.Err() != nil {
+		return -1, ctx.Err()
 	}
-	err := probe(ctx, OwnedProbeTarget{protectedReserveProbeHost, ProtectedReserveProbeURL, ProtectedReservePayloadURL})
-	if err == nil && ctx.Err() != nil {
-		return ctx.Err()
-	}
-	// A verified TLS reply can fail validation during a responder outage.
-	// Preserve the unavailable verdict when both attempts fail.
-	if ctx.Err() == nil && err != nil &&
-		(errors.Is(primaryErr, errOwnedProbeResponseInvalid) || errors.Is(err, errOwnedProbeResponseInvalid)) {
-		return errOwnedProbeUnavailable
-	}
-	return err
+	return winner, verdict
 }
 
-// OwnedURLTest is the light post-start liveness/endpoint check, using only the
-// existing owned responders. General URLTest and latency selection do not retry.
-func OwnedURLTest(ctx context.Context, detour N.Dialer) (delay uint16, err error) {
-	err = ProbeOwnedTargets(ctx, func(ctx context.Context, target OwnedProbeTarget) error {
-		var probeErr error
-		delay, probeErr = URLTest(ctx, target.ProbeURL, detour)
-		return probeErr
+// A light check requires two verified HEAD replies. Startup requires both
+// responders to complete the 204 and 64 KiB GETs on their respective sessions.
+func OwnedURLTest(ctx context.Context, detour N.Dialer) (uint16, error) {
+	return ownedDelay(ctx, func(ctx context.Context, _ int, t OwnedProbeTarget) (uint16, error) {
+		return singleURLTest(ctx, t.ProbeURL, detour)
 	})
-	return
 }
 
-// ProtectedURLTest proves the startup route with two GETs in one verified TLS
-// session. The caller owns the deadline and the captured outbound identity.
-// A non-nil stage uses zero for no active phase and ProbeStage+1 otherwise.
+func ownedDelay(ctx context.Context, probe func(context.Context, int, OwnedProbeTarget) (uint16, error)) (uint16, error) {
+	var delays [OwnedTargetCount]uint16
+	index, err := ProbeOwnedTargets(ctx, func(ctx context.Context, i int, t OwnedProbeTarget) error {
+		var err error
+		delays[i], err = probe(ctx, i, t)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return max(1, delays[index]), nil
+}
+
 func ProtectedURLTest(ctx context.Context, detour N.Dialer, stage *atomic.Uint32) (uint16, error) {
-	var delay uint16
-	err := ProbeOwnedTargets(ctx, func(attemptCtx context.Context, target OwnedProbeTarget) error {
-		var probeErr error
-		delay, probeErr = protectedURLTestAt(attemptCtx, detour, target, stage, ctx)
-		return probeErr
+	var mu sync.Mutex
+	var phases [OwnedTargetCount]uint32
+	return ownedDelay(ctx, func(attempt context.Context, i int, t OwnedProbeTarget) (uint16, error) {
+		// A finished worker cannot erase the stage of a remaining slow peer.
+		observe := func(phase uint32) {
+			if stage == nil {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if ctx.Err() == nil {
+				phases[i] = phase
+				stage.Store(max(phases[0], phases[1], phases[2]))
+			}
+		}
+		return protectedURLTestAt(attempt, detour, t, observe, ctx)
 	})
-	return delay, err
 }
 
-func protectedURLTestAt(ctx context.Context, detour N.Dialer, target OwnedProbeTarget, stage *atomic.Uint32, overall context.Context) (uint16, error) {
+func protectedURLTestAt(ctx context.Context, detour N.Dialer, target OwnedProbeTarget, stage func(uint32), overall context.Context) (uint16, error) {
 	started := time.Now()
 	if stage != nil && overall.Err() == nil {
-		stage.Store(uint32(ProbeStageConnect) + 1)
+		stage(uint32(ProbeStageConnect) + 1)
 	}
 	conn, err := detour.DialContext(ctx, "tcp", M.ParseSocksaddr(target.Host+":443"))
 	if err != nil {
 		if stage != nil && overall.Err() == nil {
-			stage.Store(0)
+			stage(0)
 		}
 		return 0, &ProbeError{Stage: ProbeStageConnect, Err: err}
 	}
@@ -203,11 +255,11 @@ func protectedURLTestAt(ctx context.Context, detour N.Dialer, target OwnedProbeT
 		// worker observes cancellation before the caller reads the snapshot.
 		defer func() {
 			if overall.Err() == nil {
-				stage.Store(0)
+				stage(0)
 			}
 		}()
 		if overall.Err() == nil {
-			stage.Store(uint32(ProbeStageTLS) + 1)
+			stage(uint32(ProbeStageTLS) + 1)
 		}
 	}
 
@@ -219,7 +271,7 @@ func protectedURLTestAt(ctx context.Context, detour N.Dialer, target OwnedProbeT
 		return 0, &ProbeError{Stage: ProbeStageTLS, Err: err}
 	}
 	if stage != nil && overall.Err() == nil {
-		stage.Store(uint32(ProbeStageResponse) + 1)
+		stage(uint32(ProbeStageResponse) + 1)
 	}
 	reader := bufio.NewReader(secured)
 	if _, err := ProbeGET204(ctx, secured, reader, target.ProbeURL); err != nil {
@@ -319,7 +371,7 @@ func ProbeGET64K(ctx context.Context, conn net.Conn, reader *bufio.Reader, endpo
 			switch endpoint {
 			case ProtectedPayloadURL:
 				target = "owned_api"
-			case ProtectedReservePayloadURL:
+			case ProtectedReservePayloadURL, ProtectedThirdPayloadURL:
 				target = "owned_reserve"
 			}
 			if target != "" {
