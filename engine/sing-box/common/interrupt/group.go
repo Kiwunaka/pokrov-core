@@ -23,6 +23,12 @@ func NewGroup() *Group {
 	return &Group{}
 }
 
+func (g *Group) Empty() bool {
+	g.access.Lock()
+	defer g.access.Unlock()
+	return g.connections.Len() == 0
+}
+
 func (g *Group) NewConn(conn net.Conn, isExternal bool) net.Conn {
 	g.access.Lock()
 	defer g.access.Unlock()

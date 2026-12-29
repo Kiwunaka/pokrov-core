@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/interrupt"
+	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	M "github.com/sagernet/sing/common/metadata"
@@ -27,7 +28,8 @@ func RegisterYouTube(registry *outbound.Registry) {
 	outbound.Register[youtubeOptions](registry, C.TypePokrovYouTube, newYouTube)
 }
 
-// The client supplies the protected routes admitted by the country selection.
+// The client supplies either a country-scoped list, or the dedicated BOOST
+// route followed by the user's ordinary protected exit.
 // The player's control and media sockets must share the same egress.
 type youtubeOutbound struct {
 	outbound.Adapter
@@ -40,6 +42,8 @@ type youtubeOutbound struct {
 	shortFailures int
 	lastCycle     time.Time
 	stall         time.Duration
+	boost         bool
+	checking      chan struct{}
 }
 
 func newYouTube(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options youtubeOptions) (adapter.Outbound, error) {
@@ -51,13 +55,26 @@ func newYouTube(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag 
 }
 
 func (g *youtubeOutbound) Start() error {
-	for _, tag := range g.Dependencies() {
+	tags := g.Dependencies()
+	g.boost = tags[0] == "pokrov-youtube-boost"
+	if g.boost && (len(tags) != 2 || tags[0] == tags[1]) {
+		return errors.New("YouTube BOOST requires one distinct fallback")
+	}
+	for i, tag := range tags {
 		path, ok := g.manager.Outbound(tag)
 		if !ok {
 			return errors.New("missing YouTube route")
 		}
+		if g.boost && i == 0 && path.Type() != C.TypeVLESS {
+			return errors.New("YouTube BOOST requires a VLESS exit")
+		}
 		switch path.Type() {
 		case "vless", "hysteria2", "awg", "wireguard":
+			g.paths = append(g.paths, path)
+		case C.TypeWARP:
+			if !g.boost || i != 1 || tag != "pokrov-warp" {
+				return errors.New("WARP is only supported as the selected YouTube fallback")
+			}
 			g.paths = append(g.paths, path)
 		case "naive":
 			protected, ok := path.(interface{ IsProtectedH2() bool })
@@ -89,7 +106,7 @@ func (g *youtubeOutbound) healthy(gen uint64) {
 
 func (g *youtubeOutbound) failed(gen uint64, since time.Time, definite bool) {
 	g.mu.Lock()
-	if gen != g.generation || g.lastMedia.After(since) {
+	if gen != g.generation || g.lastMedia.After(since) || (g.boost && gen%2 != 0) {
 		g.mu.Unlock()
 		return
 	}
@@ -116,6 +133,45 @@ func (g *youtubeOutbound) failed(gen uint64, since time.Time, definite bool) {
 		// Old signed media URLs may be bound to the previous exit address.
 		previous.Interrupt(true)
 	}
+}
+
+// Do not split a running player across two IPs. The next request after all
+// fallback sockets close may check BOOST once per minute. Its probe uses the
+// actual protected path and never updates the ordinary VPN's latency history.
+func (g *youtubeOutbound) recoverBoost(ctx context.Context) error {
+	g.mu.Lock()
+	if pending := g.checking; pending != nil {
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-pending:
+			return ctx.Err()
+		}
+	}
+	if g.generation%2 == 0 || time.Since(g.lastCycle) < time.Minute || (g.flows != nil && !g.flows.Empty()) {
+		g.mu.Unlock()
+		return nil
+	}
+	gen := g.generation
+	g.checking = make(chan struct{})
+	g.lastCycle = time.Now()
+	g.mu.Unlock()
+
+	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+	_, err := urltest.URLTest(probe, "https://www.youtube.com/generate_204", g.paths[0])
+	ok := err == nil && probe.Err() == nil
+	cancel()
+	g.mu.Lock()
+	if ok && gen == g.generation && (g.flows == nil || g.flows.Empty()) {
+		g.generation++
+		g.shortFailures = 0
+		g.lastCycle = time.Time{}
+	}
+	close(g.checking)
+	g.checking = nil
+	g.mu.Unlock()
+	return ctx.Err()
 }
 
 // Register before releasing the generation lock. A dial that finished after
@@ -151,7 +207,7 @@ func youtubeService(name string) bool {
 	if youtubeMedia(name) {
 		return true
 	}
-	for _, suffix := range []string{"youtube.com", "youtu.be", "ytimg.com", "youtube-nocookie.com", "youtubei.googleapis.com", "youtube.googleapis.com"} {
+	for _, suffix := range []string{"youtube.com", "youtu.be", "ytimg.com", "youtube-nocookie.com", "youtubei.googleapis.com", "youtube.googleapis.com", "yt3.ggpht.com"} {
 		if name == suffix || strings.HasSuffix(name, "."+suffix) {
 			return true
 		}
@@ -162,7 +218,15 @@ func youtubeService(name string) bool {
 func (g *youtubeOutbound) DialContext(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error) {
 	name := youtubeName(ctx, dest)
 	if dest.Port != 443 || !youtubeService(name) {
+		if g.boost {
+			return g.paths[1].DialContext(ctx, network, dest)
+		}
 		return g.paths[0].DialContext(ctx, network, dest)
+	}
+	if g.boost {
+		if err := g.recoverBoost(ctx); err != nil {
+			return nil, err
+		}
 	}
 	path, gen := g.current()
 	started := time.Now()
@@ -181,16 +245,24 @@ func (g *youtubeOutbound) DialContext(ctx context.Context, network string, dest 
 		conn.Close()
 		return nil, net.ErrClosed
 	}
-	if !youtubeMedia(name) {
+	if !g.boost && !youtubeMedia(name) {
 		return conn, nil
 	}
-	return &youtubeConn{Conn: conn, flow: youtubeFlow{owner: g, generation: gen, stopSocket: conn.Close}}, nil
+	return &youtubeConn{Conn: conn, flow: youtubeFlow{owner: g, generation: gen, control: !youtubeMedia(name), stopSocket: conn.Close}}, nil
 }
 
 func (g *youtubeOutbound) ListenPacket(ctx context.Context, dest M.Socksaddr) (net.PacketConn, error) {
 	name := youtubeName(ctx, dest)
 	if dest.Port != 443 || !youtubeService(name) {
+		if g.boost {
+			return g.paths[1].ListenPacket(ctx, dest)
+		}
 		return g.paths[0].ListenPacket(ctx, dest)
+	}
+	if g.boost {
+		if err := g.recoverBoost(ctx); err != nil {
+			return nil, err
+		}
 	}
 	path, gen := g.current()
 	started := time.Now()
@@ -209,10 +281,10 @@ func (g *youtubeOutbound) ListenPacket(ctx context.Context, dest M.Socksaddr) (n
 		conn.Close()
 		return nil, net.ErrClosed
 	}
-	if !youtubeMedia(name) {
+	if !g.boost && !youtubeMedia(name) {
 		return conn, nil
 	}
-	return &youtubePacket{PacketConn: conn, flow: youtubeFlow{owner: g, generation: gen, stopSocket: conn.Close}}, nil
+	return &youtubePacket{PacketConn: conn, flow: youtubeFlow{owner: g, generation: gen, control: !youtubeMedia(name), stopSocket: conn.Close}}, nil
 }
 
 // Observe byte counts only. A completed handshake followed by an idle browser
@@ -223,6 +295,7 @@ type youtubeFlow struct {
 	generation               uint64
 	stopSocket               func() error
 	pending                  time.Time
+	control                  bool
 	started, handshake, done bool
 	received                 int
 	timer                    *time.Timer
@@ -284,6 +357,11 @@ func (f *youtubeFlow) read(n int, err error) {
 			f.timer = nil
 			f.pending = time.Time{}
 			f.handshake = false
+			if f.control {
+				// A control socket can stay idle indefinitely after its first reply.
+				f.done = true
+				return
+			}
 		}
 		f.received += n
 		if f.received >= 32*1024 {

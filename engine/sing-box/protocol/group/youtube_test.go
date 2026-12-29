@@ -2,16 +2,185 @@ package group
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
+	boxTLS "github.com/sagernet/sing-box/common/tls"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
 )
+
+type youtubeTestManager struct {
+	adapter.OutboundManager
+	routes map[string]adapter.Outbound
+}
+
+func (m youtubeTestManager) Outbound(tag string) (adapter.Outbound, bool) {
+	path, ok := m.routes[tag]
+	return path, ok
+}
+
+type youtubeTestExit struct {
+	selectionTestOutbound
+	fail, protected bool
+	probeAddress    string
+	tcp, udp        int
+}
+
+func (p *youtubeTestExit) IsProtectedH2() bool { return p.protected }
+
+func (p *youtubeTestExit) DialContext(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error) {
+	if p.probeAddress != "" && dest.Fqdn == "www.youtube.com" {
+		return (&net.Dialer{}).DialContext(ctx, network, p.probeAddress)
+	}
+	p.tcp++
+	if p.fail {
+		return nil, io.EOF
+	}
+	client, server := net.Pipe()
+	go func() { defer server.Close(); io.Copy(io.Discard, server) }()
+	return client, nil
+}
+
+func (p *youtubeTestExit) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	p.udp++
+	if p.fail {
+		return nil, io.EOF
+	}
+	return net.ListenPacket("udp4", "127.0.0.1:0")
+}
+
+func boostTestGroup(t *testing.T, kind, tag string, protected bool) (*youtubeOutbound, *youtubeTestExit, *youtubeTestExit) {
+	t.Helper()
+	primary := &youtubeTestExit{selectionTestOutbound: selectionTestOutbound{tag: "pokrov-youtube-boost", kind: "vless"}}
+	fallback := &youtubeTestExit{selectionTestOutbound: selectionTestOutbound{tag: tag, kind: kind}, protected: protected}
+	ctx := service.ContextWith[adapter.OutboundManager](t.Context(), youtubeTestManager{routes: map[string]adapter.Outbound{
+		primary.Tag(): primary, fallback.Tag(): fallback,
+	}})
+	route, err := newYouTube(ctx, nil, nil, "youtube", youtubeOptions{Outbounds: []string{primary.Tag(), fallback.Tag()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return route.(*youtubeOutbound), primary, fallback
+}
+
+func TestYouTubeBoostKeepsOrdinaryExitAndSelectedFallback(t *testing.T) {
+	for _, kind := range []string{"vless", "hysteria2", "awg", "wireguard", "naive", "warp"} {
+		t.Run(kind, func(t *testing.T) {
+			g, boost, selected := boostTestGroup(t, kind, "pokrov-"+kind, true)
+			if err := g.Start(); err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			dial := func(name string) net.Conn {
+				t.Helper()
+				c, err := g.DialContext(ctx, "tcp", M.Socksaddr{Fqdn: name, Port: 443})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { c.Close() })
+				return c
+			}
+			ordinary := dial("youtube.com.example.org")
+			control := dial("youtubei.googleapis.com")
+			if boost.tcp != 1 || selected.tcp != 1 {
+				t.Fatal("wrong control or unrelated destination")
+			}
+			boost.fail = true
+			packet, err := g.ListenPacket(ctx, M.Socksaddr{Fqdn: "r.googlevideo.com", Port: 443})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer packet.Close()
+			if boost.udp != 1 || selected.udp != 1 {
+				t.Fatal("QUIC did not retry on selected exit")
+			}
+			control.SetReadDeadline(time.Now().Add(time.Second))
+			if _, err := control.Read(make([]byte, 1)); err == nil {
+				t.Fatal("old player connection kept open")
+			}
+			if _, err := ordinary.Write([]byte("ok")); err != nil {
+				t.Fatal("unrelated connection interrupted", err)
+			}
+			dial("yt3.ggpht.com")
+			if boost.tcp != 1 || selected.tcp != 2 {
+				t.Fatal("media and control used different exits")
+			}
+		})
+	}
+	for _, kind := range []string{"naive", "warp", "direct", "selector", "block"} {
+		g, _, _ := boostTestGroup(t, kind, "untrusted", false)
+		if g.Start() == nil {
+			t.Fatalf("invalid fallback accepted: %s", kind)
+		}
+	}
+}
+
+func TestYouTubeBoostReturnsOnlyAfterVerifiedIdle(t *testing.T) {
+	pair, err := boxTLS.GenerateKeyPair(nil, nil, nil, "www.youtube.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var healthy atomic.Bool
+	var probes atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead || r.URL.Path != "/generate_204" {
+			t.Error("wrong service probe")
+		}
+		probes.Add(1)
+		if !healthy.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{*pair}}
+	server.StartTLS()
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	ctx := service.ContextWith[adapter.CertificateStore](t.Context(), bridgeTestRoots{roots: roots})
+	g, boost, _ := boostTestGroup(t, "hysteria2", "selected", true)
+	if err := g.Start(); err != nil {
+		t.Fatal(err)
+	}
+	boost.probeAddress = server.Listener.Addr().String()
+	boost.fail = true
+	open := func(want uint64, checks int32) net.Conn {
+		t.Helper()
+		c, err := g.DialContext(ctx, "tcp", M.Socksaddr{Fqdn: "r.googlevideo.com", Port: 443})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, gen := g.current(); gen != want || probes.Load() != checks {
+			t.Fatalf("generation %d, probes %d", gen, probes.Load())
+		}
+		return c
+	}
+	c := open(1, 0)
+	g.lastCycle = time.Now().Add(-2 * time.Minute)
+	open(1, 0).Close()
+	c.Close()
+	open(1, 1).Close()
+	healthy.Store(true)
+	boost.fail = false
+	open(1, 1).Close()
+	g.lastCycle = time.Now().Add(-2 * time.Minute)
+	open(2, 2).Close()
+	// A new failure immediately after returning must still use the chosen exit.
+	boost.fail = true
+	open(3, 2).Close()
+}
 
 type youtubeTestPath struct {
 	outbound.Adapter
